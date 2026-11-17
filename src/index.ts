@@ -77,12 +77,33 @@ function applyNodeRuntimeContainment() {
       const portNum = typeof port === "string" ? parseInt(port, 10) : port;
       
       const isLocalhost = host === "localhost" || host === "127.0.0.1" || host === "::1";
-      if (!isLocalhost || (portNum !== 8080 && portNum !== 8083)) {
-        throw new Error(`Security Violation: Connection to '${host}:${portNum}' is blocked for keycloak-provider. ONLY connection to localhost:8080 or localhost:8083 is allowed.`);
+      const isLegacyLocal = isLocalhost && (portNum === 8080 || portNum === 8083);
+      const configuredEndpoints = [
+        process.env.KEYCLOAK_URL,
+        process.env.KEYCLOAK_ISSUER_URL,
+        process.env.KEYCLOAK_JWKS_URL,
+        process.env.KEYCLOAK_TOKEN_URL,
+      ].filter(Boolean).map((value: string | undefined) => {
+        if (!value) return null;
+        try {
+          const parsed = new URL(value);
+          return {
+            host: parsed.hostname,
+            port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
+          };
+        } catch {
+          return null;
+        }
+      }).filter(Boolean) as any[];
+      const isConfiguredEndpoint = configuredEndpoints.some((endpoint) =>
+        endpoint.host === host && endpoint.port === portNum
+      );
+      if (!isLegacyLocal && !isConfiguredEndpoint) {
+        throw new Error(`Security Violation: Connection to '${host}:${portNum}' is blocked for keycloak-provider. Only the configured Keycloak endpoint is allowed.`);
       }
       return originalConnect.apply(this, arguments as any);
     };
-    console.error("🔒 [Node Hardening Gateway] Outbound TCP network calls restricted ONLY to localhost:8080 or localhost:8083 for keycloak-provider.");
+    console.error("🔒 [Node Hardening Gateway] Outbound TCP network calls restricted to the configured Keycloak endpoint for keycloak-provider.");
   }
 }
 
@@ -91,7 +112,10 @@ function applyNodeRuntimeContainment() {
 const provider = process.env.PROVIDER_NAME || "unknown";
 const mandatoryVars = ["KEYCLOAK_URL", "KEYCLOAK_REALM"];
 if (provider === "keycloak-provider") {
-    mandatoryVars.push("KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET");
+    // The provider uses public JWKS plus per-call downscoped JIT tokens. The
+    // confidential client secret is exchanged by the gateway, not placed in
+    // an OpenSandbox provider environment.
+    mandatoryVars.push("KEYCLOAK_CLIENT_ID");
 }
 const missingVars = mandatoryVars.filter(v => !process.env[v]);
 if (missingVars.length > 0) {

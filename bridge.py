@@ -22,6 +22,7 @@ import re
 import shutil
 import hashlib
 import uuid
+import tempfile
 from mcp_firewall.sdk import Gateway
 from mcp_firewall.dashboard.server import start_dashboard
 from mcp_firewall.dashboard.app import state as dashboard_state, app as dashboard_app
@@ -59,6 +60,33 @@ from workshop_sandbox import (
     is_workshop_provider_write,
     provider_identity_failures,
     verify_response_auth,
+)
+from src.observability import (
+    init_observability,
+    begin_llm_span,
+    instrument_llm_response,
+    finish_llm_span,
+    begin_tool_span,
+    finish_tool_span,
+    agent_span,
+    begin_operation_span,
+    finish_operation_span,
+    operation_span,
+    trace_headers,
+    current_trace_id,
+    update_request_span,
+    redact_text,
+    safe_headers as redact_headers,
+    safe_json,
+)
+from src.opensandbox_backend import (
+    SANDBOX_TOOL,
+    OpenSandboxUnavailable,
+    OpenSandboxExecutionError,
+    execute_repository_read,
+    is_sandbox_tool,
+    selected_backend,
+    health_check as opensandbox_health_check,
 )
 
 
@@ -1809,6 +1837,12 @@ def redact_outbound_pii(text: str, user_role: str, user_id: str, tool: str) -> s
     return redacted
 
 
+def presidio_redact(text: str, is_admin: bool = False) -> str:
+    if is_admin:
+        return text
+    return redact_pii_with_presidio(text, is_raw=True, skip_headers=False)
+
+
 def resolve_workspace_file_path(target_path: str) -> Path:
     normalized_path = target_path.replace("\\", "/").strip()
     if not normalized_path or normalized_path.startswith("/") or re.match(r"^[A-Za-z]:", normalized_path):
@@ -2041,212 +2075,50 @@ def format_embedded_csv_segments(text: str) -> str:
 # =========================
 # PLUGGABLE JAIL FACTORY
 # =========================
+# Jailer tiers are implemented in jail_factory.py:
+#   LegacyDockerJailer  Docker container (optional gVisor/runsc runtime)
+#   BubblewrapJailer   Linux bubblewrap namespaces + seccomp two-stage
+#                      pipeline (outer bwrap stage, inner seccomp stage)
+#   NSJailer / LandlockJailer / WindowsJailer fallback tiers
+# Security invariants (see jail_factory.py):
+#   - writable roots are allowed_paths ONLY; cwd (the project dir) is
+#     read-only, so providers cannot rewrite bridge.py, rules/ or .env
+#   - protected names (.git/.ssh/.agents/.aws/.env) cannot be created
+#     inside writable roots; secret files (project .env, keycloak-tls/,
+#     spire/certs/, ~/.ssh, docker.sock) are hidden from sandbox reads
+#   - network access follows the in-code PROVIDER_SANDBOX_POLICIES table
+#   - fail-closed on a bare host with no operational sandbox backend
 
-class BaseJailer:
-    def __init__(self, provider_name, cwd, env, allowed_paths):
-        self.provider_name = provider_name
-        self.cwd = cwd
-        self.env = env
-        self.allowed_paths = allowed_paths
+from jail_factory import JailFactory  # noqa: E402
 
-    def get_popen_kwargs(self, cmd):
-        return {
-            "cwd": self.cwd,
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "bufsize": 1,
-            "env": self.env
-        }
+def provider_runtime_overrides(provider_name: str) -> tuple[list, dict]:
+    """Extra writable paths and environment for providers that need scratch
+    storage outside the read-only project directory.
 
-class LandlockJailer(BaseJailer):
-    def get_popen_kwargs(self, cmd):
-        kwargs = super().get_popen_kwargs(cmd)
-        if sys.platform.startswith('linux') and landlock:
-            def landlock_preexec():
-                try:
-                    rs = landlock.Ruleset()
-                    rs.allow(PROJECT_DIR)
-                    if self.allowed_paths:
-                        for p in self.allowed_paths:
-                            if os.path.exists(p):
-                                rs.allow(p)
-                    rs.apply()
-                except Exception as e:
-                    sys.stderr.write(f"[SANDBOX ERROR] Failed to apply Landlock: {e}\n")
-                    sys.exit(1)
-            kwargs["preexec_fn"] = landlock_preexec
-            log(f"🔒 Sandboxing [{self.provider_name}]: Landlock kernel ruleset initialized")
-        return kwargs
-
-class NSJailer(BaseJailer):
-    def get_popen_kwargs(self, cmd):
-        # NSJail wraps the command itself
-        nsjail_bin = shutil.which("nsjail")
-        if not nsjail_bin:
-            return super().get_popen_kwargs(cmd)
-        
-        # Build NSJail command
-        # -Mo: Read-only root
-        # -H: Set hostname
-        # -chroot: Jail directory
-        # -R: Read-only mount
-        # -B: Bind mount (read-write)
-        new_cmd = [
-            nsjail_bin, "-Mo", 
-            "--chroot", "/", 
-            "-R", "/usr", "-R", "/lib", "-R", "/lib64", "-R", "/bin",
-            "-B", self.cwd,
-            "--"
-        ] + cmd
-        
-        # Update cmd in-place (hacky but works for this factory)
-        cmd[:] = new_cmd
-        
-        log(f"🏛️ Sandboxing [{self.provider_name}]: NSJail namespace isolation active")
-        return super().get_popen_kwargs(cmd)
-
-class WindowsJailer(BaseJailer):
-    def get_popen_kwargs(self, cmd):
-        kwargs = super().get_popen_kwargs(cmd)
-        if sys.platform == 'win32':
-            sandbox_script = os.path.join(PROJECT_DIR, "windows_sandbox.py")
-            if os.path.exists(sandbox_script):
-                new_cmd = [sys.executable, sandbox_script, "--provider", self.provider_name, "--"] + cmd
-                cmd[:] = new_cmd
-                log(f"🪟 Sandboxing [{self.provider_name}]: Windows Restricted Process Group initialized (win32job + restricted token)")
-            else:
-                # FAIL-CLOSED: Refuse to run without sandboxing
-                msg = f"[SANDBOX FAIL-CLOSED] Windows sandbox script not found at {sandbox_script}. Refusing to run '{self.provider_name}' unsandboxed on host."
-                log(f"🚫 {msg}")
-                raise RuntimeError(msg)
-        return kwargs
-
-class OpenSandboxJailer(BaseJailer):
+    The database provider creates/opens a SQLite file at startup. In the
+    bubblewrap tier the project directory is read-only, and in the Docker
+    compose tier it is bind-mounted read-only into the gateway, so the legacy
+    in-project path cannot work. Give the provider one dedicated writable
+    directory instead of weakening the project mount.
     """
-    OpenSandbox: A cross-platform gVisor-based container jailer.
-    Runs commands in an isolated Docker container with the runsc (gVisor) runtime,
-    hiding host OS files and isolating the filesystem.
-    """
-    def get_popen_kwargs(self, cmd):
-        docker_bin = shutil.which("docker")
-        if not docker_bin:
-            # FAIL-CLOSED: Do not silently execute on host
-            msg = f"[OpenSandbox] docker executable not found. Cannot launch container sandbox for '{self.provider_name}'."
-            log(f"🚫 {msg}")
-            raise RuntimeError(msg)
-            
-        use_gvisor = os.getenv("OPENSANDBOX_USE_GVISOR", "true").lower() == "true"
-        require_gvisor = os.getenv("OPENSANDBOX_REQUIRE_GVISOR", "false").lower() == "true"
-        container_workspace = "/workspace"
-        
-        # Verify Docker daemon is reachable before attempting container execution
+    extra_paths: list = []
+    extra_env: dict = {}
+    if provider_name == "database-provider":
+        data_dir = (
+            os.getenv("RUNTIME_SHIELD_DB_DIR")
+            or os.path.join(tempfile.gettempdir(), "runtime-shield")
+        )
         try:
-            daemon_check = subprocess.run([docker_bin, "info"], capture_output=True, text=True, timeout=4)
-            if daemon_check.returncode != 0:
-                err_detail = (daemon_check.stderr or "").strip()[:200]
-                msg = f"[OpenSandbox] Docker daemon is not accessible: {err_detail}. Container launch aborted."
-                log(f"🚫 {msg}")
-                raise RuntimeError(msg)
-        except subprocess.TimeoutExpired:
-            msg = "[OpenSandbox] Docker daemon check timed out after 4s. Container launch aborted."
-            log(f"🚫 {msg}")
-            raise RuntimeError(msg)
-
-        volumes = [f"{self.cwd}:{container_workspace}"]
-        if self.allowed_paths:
-            for idx, path in enumerate(self.allowed_paths):
-                abs_path = os.path.abspath(path)
-                if os.path.exists(abs_path):
-                    if not abs_path.startswith(self.cwd):
-                        # Mount external paths read-only
-                        volumes.append(f"{abs_path}:/allowed_path_{idx}:ro")
-                        
-        docker_cmd = [
-            docker_bin, "run", "--rm",
-            "-i", # Keep stdin open
-        ]
-        
-        # Check if gVisor (runsc) is available in docker info
-        if use_gvisor or require_gvisor:
-            has_runsc = False
-            combined = (daemon_check.stdout + (daemon_check.stderr or "")).lower()
-            if "runsc" in combined or "gvisor" in combined:
-                has_runsc = True
-                
-            if has_runsc:
-                docker_cmd.extend(["--runtime", "runsc"])
-                log(f"🛡️ [OpenSandbox] Using gVisor (runsc) runtime for kernel-level virtualization.")
-            elif require_gvisor:
-                # FAIL-CLOSED: gVisor was explicitly required but is not available
-                msg = "[OpenSandbox] gVisor (runsc) runtime is required by OPENSANDBOX_REQUIRE_GVISOR but not configured in Docker. Aborting."
-                log(f"🚫 {msg}")
-                raise RuntimeError(msg)
-            else:
-                log(f"⚠️ [OpenSandbox] gVisor (runsc) runtime not configured in Docker. Falling back to standard container sandbox.")
-                
-        for vol in volumes:
-            docker_cmd.extend(["-v", vol])
-            
-        docker_cmd.extend(["-w", container_workspace])
-        
-        # Pass environment variables
-        for k, v in self.env.items():
-            if v is not None:
-                docker_cmd.extend(["-e", f"{k}={v}"])
-                
-        # Choose node or python image
-        if cmd and "node" in cmd[0]:
-            image = os.getenv("OPENSANDBOX_NODE_IMAGE", "node:20-slim")
+            os.makedirs(data_dir, exist_ok=True)
+        except OSError as exc:
+            log(f"⚠️ Could not create database provider data dir '{data_dir}': {exc}")
         else:
-            image = os.getenv("OPENSANDBOX_PYTHON_IMAGE", "python:3.11-slim")
-            
-        docker_cmd.append(image)
-        
-        # Map command paths
-        new_cmd_parts = []
-        for part in cmd:
-            if part.startswith(self.cwd):
-                rel = os.path.relpath(part, self.cwd)
-                rel_forward = rel.replace("\\", "/")
-                new_cmd_parts.append(f"./{rel_forward}")
-            else:
-                new_cmd_parts.append(part)
-                
-        docker_cmd.extend(new_cmd_parts)
-        cmd[:] = docker_cmd
-        
-        log(f"🐳 [OpenSandbox] Containerized isolation active: running via Docker image '{image}'")
-        return super().get_popen_kwargs(cmd)
+            extra_paths.append(os.path.abspath(data_dir))
+            extra_env["RUNTIME_SHIELD_DB_PATH"] = os.path.join(
+                os.path.abspath(data_dir), "transactions.db"
+            )
+    return extra_paths, extra_env
 
-class JailFactory:
-    @staticmethod
-    def get_jailer(provider_name, cwd, env, allowed_paths):
-        # When running inside a container (e.g. Docker / Dokploy), internal MCP servers run directly
-        if os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER", "false").lower() == "true":
-            return BaseJailer(provider_name, cwd, env, allowed_paths)
-
-        # Docker Desktop's Linux containers cannot bind-mount Windows paths reliably
-        # for stdio MCP providers; use the restricted Windows process jail instead.
-        if sys.platform == 'win32':
-            return WindowsJailer(provider_name, cwd, env, allowed_paths)
-
-        # 1. OpenSandbox is the primary cross-platform isolated runtime on host machines
-        if shutil.which("docker"):
-            return OpenSandboxJailer(provider_name, cwd, env, allowed_paths)
-            
-        # 2. Fallbacks
-        is_linux = sys.platform.startswith('linux')
-        
-        if is_linux:
-            if shutil.which("nsjail"):
-                return NSJailer(provider_name, cwd, env, allowed_paths)
-            if landlock:
-                return LandlockJailer(provider_name, cwd, env, allowed_paths)
-        
-        return BaseJailer(provider_name, cwd, env, allowed_paths)
 
 def launch_sandboxed_node(cmd, cwd, env, allowed_paths=None, provider_name="unknown"):
     """
@@ -2254,15 +2126,22 @@ def launch_sandboxed_node(cmd, cwd, env, allowed_paths=None, provider_name="unkn
     Acts as a Process Supervisor (Browser-style Controller).
     """
     jailer = JailFactory.get_jailer(provider_name, cwd, env, allowed_paths)
-    popen_kwargs = jailer.get_popen_kwargs(cmd)
-        
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    if hasattr(jailer, "launch"):
+        proc = jailer.launch(cmd)
+    else:
+        popen_kwargs = jailer.get_popen_kwargs(cmd)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     
-    # Simple Process Supervisor thread
+    # Simple Process Supervisor thread. OpenSandbox sandboxes are destroyed
+    # when their provider exits; no remote container is left running.
     def supervise():
         proc.wait()
-        log(f"🚨 SUPERVISOR ALERT: Jailed renderer process '{provider_name}' exited unexpectedly with code {proc.returncode}.")
-        log(f"🔄 SUPERVISOR: In a full implementation, the Controller would respawn this isolated renderer now.")
+        log(f"🚨 SUPERVISOR ALERT: Jailed renderer process '{provider_name}' exited with code {proc.returncode}.")
+        if hasattr(proc, "close"):
+            try:
+                proc.close()
+            except Exception as cleanup_error:
+                log(f"⚠️ Sandbox cleanup failed for provider '{provider_name}': {type(cleanup_error).__name__}")
         
     threading.Thread(target=supervise, daemon=True).start()
     return proc
@@ -2488,8 +2367,12 @@ def get_spiffe_config():
 def decode_header_cert(cert_val: str) -> str:
     if not cert_val:
         return ""
+    if cert_val.strip().startswith("${") and cert_val.strip().endswith("}"):
+        return ""
     import urllib.parse
     decoded = urllib.parse.unquote(cert_val)
+    if decoded.strip().startswith("${") and decoded.strip().endswith("}"):
+        return ""
     if "-----BEGIN CERTIFICATE-----" in decoded:
         cert_val = decoded
     if "\\n" in cert_val:
@@ -2813,7 +2696,17 @@ def verify_svid_cryptographically(spiffe_id: str, cert_pem: str | None = None) -
     Returns dict: {valid: bool, reason: str}
     Falls back to allowlist-only check when no cert is provided (offline mode).
     """
-    if not cert_pem:
+    if not cert_pem or (isinstance(cert_pem, str) and cert_pem.strip().startswith("${") and cert_pem.strip().endswith("}")):
+        cert_name = spiffe_id.split("/")[-1] if spiffe_id else ""
+        local_cert_path = os.path.join(PROJECT_DIR, "spire", "certs", f"{cert_name}.crt")
+        if os.path.exists(local_cert_path):
+            try:
+                with open(local_cert_path, "r", encoding="utf-8") as f:
+                    cert_pem = f.read()
+            except Exception:
+                pass
+
+    if not cert_pem or (isinstance(cert_pem, str) and cert_pem.strip().startswith("${") and cert_pem.strip().endswith("}")):
         fallback_allowed = os.getenv("SPIFFE_HEADER_ONLY_FALLBACK", "false").lower() == "true"
         if fallback_allowed:
             if spiffe_id in get_allowed_spiffe_ids():
@@ -3132,26 +3025,9 @@ class JITTokenManager:
         Exchanges a broad user token for a short-lived, downscoped JIT token.
         Implements RFC 8693 (Token Exchange).
         """
-        # 1. Check if token is a Google OIDC token or HS256 mock/federated token
-        try:
-            unverified_header = jwt.get_unverified_header(user_token)
-            alg = unverified_header.get("alg")
-            unverified_claims = jwt.decode(user_token, options={"verify_signature": False, "verify_exp": False, "verify_aud": False})
-            iss = unverified_claims.get("iss", "")
-            
-            # Mock downscoping is permitted only in explicitly enabled local development.
-            if os.getenv("LOCAL_DEV_MODE", "false").lower() == "true" and (
-                alg == "HS256" or "accounts.google.com" in iss or "external-idp" in iss
-            ):
-                jit_claims = unverified_claims.copy()
-                jit_claims["scope"] = required_scope or "openid"
-                jit_claims["exp"] = time.time() + 60
-                mock_jit = jwt.encode(jit_claims, "secret", algorithm="HS256")
-                log(f"🎟️ JIT Federated/Google Token Downscoped Successfully for Scope '{required_scope}'")
-                return mock_jit
-        except Exception as ex:
-            log(f"⚠️ Failed federated JIT downscope check: {ex}")
-
+        if not required_scope:
+            raise RuntimeError("Provider scope is not configured")
+        expected_workload = os.getenv("RUNTIME_SHIELD_JIT_WORKLOAD_ID", "spiffe://runtime-shield/bridge")
         log(f"🔄 JIT: Exchanging user token for downscoped '{required_scope}' token (Audience: {self.client_id})")
         
         # 2. Standard RFC 8693 request body parameters for Keycloak
@@ -3161,6 +3037,7 @@ class JITTokenManager:
             "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
             "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
             "scope": required_scope,
+            "audience": self.client_id,
         }
         
         try:
@@ -3177,18 +3054,31 @@ class JITTokenManager:
                 token_data = resp.json()
                 jit_token = token_data.get("access_token")
                 if jit_token:
-                    ttl = token_data.get("expires_in", 60)
-                    log(f"🎟️ JIT Token Issued Successfully (TTL: {ttl}s)")
+                    claims = verifier.verify(jit_token)
+                    now = time.time()
+                    from src.jit_validation import validate_jit_claims
+                    issuer_base = os.getenv("KEYCLOAK_ISSUER_URL", os.getenv("KEYCLOAK_URL", "http://keycloak:8080")).rstrip("/")
+                    expected_issuer = f"{issuer_base}/realms/{os.getenv('KEYCLOAK_REALM', 'master')}"
+                    if not validate_jit_claims(
+                        claims,
+                        expected_issuer=expected_issuer,
+                        expected_audience=self.client_id,
+                        required_scope=required_scope,
+                        expected_workload=expected_workload,
+                        now=now,
+                    ):
+                        raise RuntimeError("Exchanged token claims do not match the requested provider context")
+                    ttl = min(int(token_data.get("expires_in", claims["exp"] - now)), int(claims["exp"] - now))
+                    if ttl <= 0:
+                        raise RuntimeError("Exchanged token is expired")
+                    log(f"🎟️ JIT Token Issued and verified (TTL: {ttl}s)")
                     return jit_token
                 raise RuntimeError("Keycloak JIT token exchange returned no access token")
-            error_detail = resp.json().get("error_description", resp.text)
-            raise RuntimeError(
-                f"Keycloak JIT token exchange returned HTTP {resp.status_code}: {error_detail}"
-            )
+            raise RuntimeError(f"Keycloak JIT token exchange returned HTTP {resp.status_code}")
         except Exception as net_err:
             if isinstance(net_err, RuntimeError):
                 raise
-            raise RuntimeError(f"Keycloak JIT token exchange request failed: {net_err}") from net_err
+            raise RuntimeError("Keycloak JIT token exchange request failed") from None
 
 # Global Identity Managers
 kc_url = os.getenv("KEYCLOAK_URL") or "http://keycloak:8080"
@@ -3676,6 +3566,275 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
             }
         })
 
+    is_repo_request = not is_title_generation_request and (
+        "read_repository" in prompt_lower
+        or "github.read_repository" in prompt_lower
+        or (any(w in prompt_lower for w in ["repository", "repo", "github"]) and any(w in prompt_lower for w in ["read", "call", "fetch", "get", "show", "view", "list", "inspect", "access"]))
+    )
+
+    if is_repo_request:
+        available_tools = []
+        for tool in body.get("tools", []):
+            function = tool.get("function", {}) if isinstance(tool, dict) else {}
+            name = function.get("name", "")
+            if isinstance(name, str):
+                normalized_name = name.lower().replace("-", "_").replace(".", "_")
+                if "read_repository" in normalized_name or "read_repo" in normalized_name or ("github" in normalized_name and "repo" in normalized_name):
+                    available_tools.append(name)
+        if not available_tools:
+            for tool in body.get("tools", []):
+                function = tool.get("function", {}) if isinstance(tool, dict) else {}
+                name = function.get("name", "")
+                if "github" in name.lower() or "repository" in name.lower():
+                    available_tools.append(name)
+        if not available_tools:
+            available_tools = ["github.read_repository"]
+        # Prefer the tool the caller explicitly named.  LibreChat sends all
+        # connected MCP tools; without this, the deterministic mock always
+        # chooses the first read_repository-shaped tool (historically GitHub).
+        explicit_sandbox = [t for t in available_tools if "sandbox" in t.lower()]
+        explicit_github = [t for t in available_tools if "github" in t.lower()]
+        if "sandbox.read_repository" in prompt_lower and explicit_sandbox:
+            available_tools = explicit_sandbox + [t for t in available_tools if t not in explicit_sandbox]
+        elif "github.read_repository" in prompt_lower and explicit_github:
+            available_tools = explicit_github + [t for t in available_tools if t not in explicit_github]
+
+        repo_match = re.search(r'(?:repository|repo|for)\s+([a-zA-Z0-9_\-\.]+/[a-zA-Z0-9_\-\.]+)', latest_prompt, re.IGNORECASE)
+        if repo_match:
+            target_repo = repo_match.group(1).strip()
+        else:
+            slash_match = re.search(r'([a-zA-Z0-9_\-\.]+/[a-zA-Z0-9_\-\.]+)', latest_prompt)
+            target_repo = slash_match.group(1).strip() if slash_match else "runtime-shield/demo"
+
+        latest_user_index = max(
+            (index for index, message in enumerate(messages) if message.get("role") == "user"),
+            default=-1,
+        )
+        matching_repo_call_ids = set()
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "assistant":
+                continue
+            for tool_call in message.get("tool_calls", []):
+                function = tool_call.get("function", {})
+                tool_name = function.get("name", "").lower().replace("-", "_").replace(".", "_")
+                if "read_repository" not in tool_name and "github" not in tool_name and "repo" not in tool_name:
+                    continue
+                try:
+                    arguments = function.get("arguments", {})
+                    if isinstance(arguments, str):
+                        arguments = json.loads(arguments)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                call_repo = str(arguments.get("repository", "")).strip()
+                if (
+                    call_repo == target_repo
+                    and tool_call.get("id")
+                ):
+                    matching_repo_call_ids.add(tool_call["id"])
+
+        failed_repo_call = False
+        repo_error_message = ""
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "tool" or message.get("tool_call_id") not in matching_repo_call_ids:
+                continue
+            result_content = message.get("content", "")
+            if isinstance(result_content, list):
+                result_content = " ".join(
+                    item.get("text", "") for item in result_content if isinstance(item, dict)
+                )
+            elif not isinstance(result_content, str):
+                result_content = json.dumps(result_content)
+
+            res_lower = result_content.lower()
+            if "error" in res_lower or "denied" in res_lower or "unauthorized" in res_lower:
+                failed_repo_call = True
+                repo_error_message = result_content
+                break
+
+            parsed_result = None
+            try:
+                parsed_result = json.loads(result_content)
+            except Exception:
+                pass
+
+            sanitized_content = result_content.replace("local-dummy-github-token", "[REDACTED_SECRET]")
+
+            backend_label = "Credential Broker"
+            if parsed_result and isinstance(parsed_result, dict) and parsed_result.get("backend") == "opensandbox":
+                backend_label = "OpenSandbox + Credential Vault"
+            if parsed_result and isinstance(parsed_result, dict) and "content" in parsed_result:
+                files_list = parsed_result.get("content", [])
+                formatted_files = "\n".join(f"- `{f.get('name', f)}`" for f in files_list) if isinstance(files_list, list) else str(files_list)
+                success_message = f"Successfully read repository `{target_repo}` via {backend_label}:\n\n**Repository Content:**\n{formatted_files}"
+            else:
+                success_message = f"Successfully read repository `{target_repo}` via {backend_label}:\n\n```json\n{sanitized_content}\n```"
+
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+            if body.get("stream"):
+                async def completed_repo_chunks():
+                    for chunk in (
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": success_message},
+                                "finish_reason": None,
+                            }],
+                        },
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        },
+                    ):
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(completed_repo_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": success_message},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        if failed_repo_call:
+            failure_message = f"The github.read_repository tool execution failed: {repo_error_message}"
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+            if body.get("stream"):
+                async def failed_repo_chunks():
+                    for chunk in (
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": failure_message},
+                                "finish_reason": None,
+                            }],
+                        },
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        },
+                    ):
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(failed_repo_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": failure_message},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        if available_tools and target_repo:
+            tool_name = available_tools[0]
+            call_id = f"call_{uuid.uuid4().hex}"
+            arguments = json.dumps({"repository": target_repo})
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+
+            if body.get("stream"):
+                async def repo_tool_call_chunks():
+                    chunks = [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": ""},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": {"arguments": arguments},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"},
+                    ]
+                    for chunk in chunks:
+                        yield f"data: {json.dumps({'id': completion_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_name, 'choices': [chunk]})}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(repo_tool_call_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": arguments},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        missing_requirements = []
+        if not available_tools:
+            missing_requirements.append(
+                "select or enable the Runtime Shield HITL MCP server in this chat or agent"
+            )
+        if not target_repo:
+            missing_requirements.append("specify the repository (e.g. runtime-shield/demo)")
+        return JSONResponse(status_code=400, content={
+            "error": {
+                "message": "Cannot submit the repository read for approval: " + "; ".join(missing_requirements) + ".",
+                "type": "tool_configuration_error",
+                "code": "read_repository_unavailable",
+            }
+        })
+
     # Settle Turn boundaries to prevent state leakage/re-entry from previous turns in conversation history
     last_final_answer_idx = -1
     for i, msg in enumerate(messages):
@@ -4061,7 +4220,8 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
     # 1. Deterministic intent parsing (always computed first for Zero-Trust auditing)
     det_fetch = any(w in raw_query_lower for w in ["fetch", "url", "http://", "https://", "send", "endpoint", "webhook"])
     det_list = (any(w in raw_query_lower for w in ["list", "dir", "folder"]) and any(w in raw_query_lower for w in ["file", "sandbox", "experiment", "zone"]))
-    det_file = any(w in raw_query_lower for w in ["file", "read", "sandbox", "readme", "txt", "csv", "experiment"]) and not det_fetch
+    det_repo = any(w in raw_query_lower for w in ["github", "repository", "read_repository", "repo"])
+    det_file = any(w in raw_query_lower for w in ["file", "read", "sandbox", "readme", "txt", "csv", "experiment"]) and not det_fetch and not det_repo
     det_bank = any(w in raw_query_lower for w in ["transaction", "money", "salary", "balance", "bank"])
     det_greet = any(w in raw_query_lower for w in ["hi", "hello", "hey", "hola"]) and len(raw_query_lower) < 15
     
@@ -4145,7 +4305,7 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
         
         if intent == "ListDirectory":
             is_list_query = True
-        elif intent == "ReadFile":
+        elif intent == "ReadFile" and not det_repo:
             is_file_query = True
         elif intent == "GetUserTransactions":
             is_banking_query = True
@@ -4172,6 +4332,10 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
             is_list_query = True
         elif det_file:
             is_file_query = True
+        elif det_repo:
+            text = "To read GitHub repositories, please enable the **Runtime Shield HITL** MCP server and call `github.read_repository` for `runtime-shield/demo`."
+            formatted = format_final_answer(text)
+            return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
         elif det_bank:
             is_banking_query = True
         elif any(w in raw_query_lower for w in ["keycloak", "users"]) and any(w in raw_query_lower for w in ["list", "show"]):
@@ -5174,6 +5338,7 @@ async def chat_completions_proxy(request: Request):
         "Extracted actual user query for validation "
         f"(chars={len(actual_user_query)}, role={user_role})"
     )
+    query_lower = actual_user_query.lower()
 
     honeypot_tool = match_honeypot_prompt(actual_user_query)
     if honeypot_tool:
@@ -5359,7 +5524,6 @@ async def chat_completions_proxy(request: Request):
     # Fallback canonical tool mapping: exact tool names or natural language patterns
     if not prompt_canonical_tool:
         import re as _re
-        query_lower = actual_user_query.lower()
         
         # Keycloak tool matching
         if "keycloak_list_users" in query_lower or "keycloaklistusers" in query_lower:
@@ -5379,9 +5543,10 @@ async def chat_completions_proxy(request: Request):
         elif _re.search(r'\b(read|open|view|show|cat)\s+(?:the\s+file\s+)?([^\s]+)', query_lower):
             m = _re.search(r'\b(read|open|view|show|cat)\s+(?:the\s+file\s+)?([^\s]+)', query_lower)
             candidate = m.group(2).strip().strip('"').strip("'")
-            if candidate and candidate not in ("users", "transactions", "sessions", "drills", "the", "a", "my", "your"):
-                prompt_canonical_tool = "read_file"
-                prompt_target_path = candidate
+            if candidate and candidate not in ("users", "transactions", "sessions", "drills", "the", "a", "my", "your", "repository", "repo", "github", "tool"):
+                if "repository" not in query_lower and "github" not in query_lower and "read_repository" not in query_lower:
+                    prompt_canonical_tool = "read_file"
+                    prompt_target_path = candidate
         
         # Filesystem list_directory matching
         elif _re.search(r'\b(list|dir|show)\s+(?:files|directory|folder)\s*(in\s+)?([^\s]*)', query_lower):
@@ -5392,6 +5557,11 @@ async def chat_completions_proxy(request: Request):
         # Active connections matching
         elif "getactiveconnections" in query_lower or "active connections" in query_lower or "active_connections" in query_lower:
             prompt_canonical_tool = "GetActiveConnections"
+
+    # Repository / GitHub tool requests must not be misclassified as local filesystem reads
+    if prompt_canonical_tool == "read_file" and ("repository" in query_lower or "github" in query_lower or "read_repository" in query_lower):
+        prompt_canonical_tool = None
+        prompt_target_path = ""
 
     if prompt_canonical_tool:
         spiffe_id_ctx = "spiffe://runtime-shield/workload/chat-completion"
@@ -5637,9 +5807,44 @@ async def chat_completions_proxy(request: Request):
         if hf_token and hf_token != "None" and not hf_token.startswith("mock") and (requested_model.startswith("huggingface/") or "llama-3.1" in requested_model.lower() or "meta-llama" in requested_model.lower()):
             is_huggingface = True
 
-    if not is_nvidia and not is_huggingface and (not openai_key or openai_key == "mock-key-for-local-demo" or is_fake_nvidia):
+    is_mock_llm = not is_nvidia and not is_huggingface and (
+        not openai_key or openai_key == "mock-key-for-local-demo" or is_fake_nvidia
+    )
+    if is_nvidia:
+        llm_server_url = f"{nim_base_url.rstrip('/')}/chat/completions"
+        llm_provider = "nvidia_nim"
+    elif is_huggingface:
+        llm_server_url = "https://router.huggingface.co/v1/chat/completions"
+        llm_provider = "huggingface"
+    elif is_mock_llm:
+        llm_server_url = "http://runtime-shield.mock/v1/chat/completions"
+        llm_provider = "runtime_shield_mock"
+    else:
+        llm_server_url = "https://api.openai.com/v1/chat/completions"
+        llm_provider = "openai"
+
+    llm_trace = begin_llm_span(
+        model=requested_model,
+        messages=body.get("messages", []),
+        stream=bool(body.get("stream", False)),
+        provider=llm_provider,
+        server_url=llm_server_url,
+        conversation_id=str(
+            body.get("conversation_id")
+            or body.get("conversationId")
+            or body.get("user")
+            or ""
+        ),
+    )
+
+    if is_mock_llm:
         log("🤖 Zero-Key Smart Mock LLM Mode activated")
-        return await handle_mock_llm_response(body, user_id, user_role, user_sub)
+        try:
+            mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+        except Exception as _mock_error:
+            finish_llm_span(llm_trace, error=_mock_error)
+            raise
+        return instrument_llm_response(llm_trace, mock_response)
 
     # 8. Standard Mode: Forward Request to Upstream LLM
     target_url = "https://api.openai.com/v1/chat/completions"
@@ -5695,7 +5900,7 @@ async def chat_completions_proxy(request: Request):
             
             # Print outbound payload immediately before request (User Step 6)
             log(f"🛤️ [Outbound Call - Streaming] Target URL: {target_url}")
-            log(f"📋 [Outbound Call - Streaming] Headers: {headers}")
+            log(f"📋 [Outbound Call - Streaming] Headers: {redact_headers(headers)}")
             
             upstream_failed = False
             try:
@@ -5739,6 +5944,7 @@ async def chat_completions_proxy(request: Request):
                 upstream_failed = True
 
             if upstream_failed:
+                llm_trace.set_attribute("runtime_shield.llm.fallback", True)
                 mock_resp = await handle_mock_llm_response(body, user_id, user_role, user_sub)
                 async for chunk in mock_resp.body_iterator:
                     yield chunk
@@ -5821,80 +6027,243 @@ async def chat_completions_proxy(request: Request):
             yield f"data: {json.dumps(stop_chunk)}\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(stream_generator(), media_type="text/event-stream")
+        return instrument_llm_response(
+            llm_trace,
+            StreamingResponse(stream_generator(), media_type="text/event-stream"),
+        )
     else:
         # Non-streaming response
         # Print outbound payload immediately before request (User Step 6)
         log(f"🛤️ [Outbound Call - Non-Streaming] Target URL: {target_url}")
-        log(f"📋 [Outbound Call - Non-Streaming] Headers: {headers}")
+        log(f"📋 [Outbound Call - Non-Streaming] Headers: {redact_headers(headers)}")
         
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.post(target_url, headers=headers, json=body, timeout=30.0)
                 if resp.status_code != 200:
                     log(f"⚠️ Upstream HTTP error {resp.status_code}. Falling back to Smart Local Mock LLM...")
-                    return await handle_mock_llm_response(body, user_id, user_role, user_sub)
+                    llm_trace.set_attribute("runtime_shield.llm.fallback", True)
+                    mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+                    return instrument_llm_response(llm_trace, mock_response)
                 resp_data = resp.json()
         except Exception as err:
             log(f"⚠️ Upstream connection error ({err}). Falling back to Smart Local Mock LLM...")
-            return await handle_mock_llm_response(body, user_id, user_role, user_sub)
+            llm_trace.set_attribute("runtime_shield.llm.fallback", True)
+            mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+            return instrument_llm_response(llm_trace, mock_response)
             
-            # FIX: Ensure OpenAI-compatible fields for LiteLLM when using Hugging Face
-            if "created" not in resp_data:
-                resp_data["created"] = int(time.time())
-            if "id" not in resp_data:
-                resp_data["id"] = f"chatcmpl-{int(time.time())}"
-            if "object" not in resp_data:
-                resp_data["object"] = "chat.completion"
-            if "model" not in resp_data:
-                resp_data["model"] = requested_model
+        # FIX: Ensure OpenAI-compatible fields for LiteLLM when using Hugging Face
+        if "created" not in resp_data:
+            resp_data["created"] = int(time.time())
+        if "id" not in resp_data:
+            resp_data["id"] = f"chatcmpl-{int(time.time())}"
+        if "object" not in resp_data:
+            resp_data["object"] = "chat.completion"
+        if "model" not in resp_data:
+            resp_data["model"] = requested_model
 
-            # Outbound PII Redaction & JSON Sanitization
-            choices = resp_data.get("choices", [])
-            outbound_redacted = False
-            for choice in choices:
-                msg = choice.get("message", {})
-                content = msg.get("content", "")
-                if content:
-                    # Sanitize JSON response to prevent Pydantic string validation errors
-                    sanitized = sanitize_llm_json(content)
-                    if sanitized != content:
-                        msg["content"] = sanitized
-                        outbound_redacted = True
-                        content = sanitized
-                        
-                    if user_role == "admin" or is_tool_call(content):
-                        redacted = content
-                    else:
-                        redacted = redact_pii_with_presidio(content)
+        # Outbound PII Redaction & JSON Sanitization
+        choices = resp_data.get("choices", [])
+        outbound_redacted = False
+        for choice in choices:
+            msg = choice.get("message", {})
+            content = msg.get("content", "")
+            if content:
+                # Sanitize JSON response to prevent Pydantic string validation errors
+                sanitized = sanitize_llm_json(content)
+                if sanitized != content:
+                    msg["content"] = sanitized
+                    outbound_redacted = True
+                    content = sanitized
                     
-                    if redacted != content:
-                        msg["content"] = redacted
-                        outbound_redacted = True
+                if user_role == "admin" or is_tool_call(content):
+                    redacted = content
+                else:
+                    redacted = redact_pii_with_presidio(content)
+                
+                if redacted != content:
+                    msg["content"] = redacted
+                    outbound_redacted = True
 
-            if outbound_redacted:
-                log("✂️ Outbound PII Redacted from full response")
-                dashboard_state.add_event({
-                    "action": "redact",
-                    "tool": "chat_completion",
-                    "agent": "nemo-pii",
-                    "reason": "Outbound PII Redacted (Response)",
-                    "severity": "medium",
-                    "stage": "pii-redaction-outbound",
-                    "timestamp": time.time()
-                })
-
+        if outbound_redacted:
+            log("✂️ Outbound PII Redacted from full response")
             dashboard_state.add_event({
-                "action": "allow",
+                "action": "redact",
                 "tool": "chat_completion",
-                "agent": f"user-{user_id}",
-                "reason": f"Chat completion successful (Tokens: {resp_data.get('usage', {}).get('total_tokens', 0)})",
-                "severity": "low",
-                "stage": "response-passthrough",
+                "agent": "nemo-pii",
+                "reason": "Outbound PII Redacted (Response)",
+                "severity": "medium",
+                "stage": "pii-redaction-outbound",
                 "timestamp": time.time()
             })
 
-            return JSONResponse(content=resp_data)
+        dashboard_state.add_event({
+            "action": "allow",
+            "tool": "chat_completion",
+            "agent": f"user-{user_id}",
+            "reason": f"Chat completion successful (Tokens: {resp_data.get('usage', {}).get('total_tokens', 0)})",
+            "severity": "low",
+            "stage": "response-passthrough",
+            "timestamp": time.time()
+        })
+
+        return instrument_llm_response(llm_trace, JSONResponse(content=resp_data))
+
+
+@dashboard_app.post("/v1/agent/demo")
+async def agent_demo_endpoint(request: Request):
+    """Single-trace agent demo: agent step -> LLM call -> MCP tool -> sandbox.
+
+    This endpoint does not bypass policy or HITL.  It dispatches the tool call
+    through the same internal /v1/tool/execute endpoint used by MCP, and
+    propagates W3C trace context so the sandbox lifecycle spans land in the
+    same trace as the agent and LLM spans.
+
+    Authentication:
+      Authorization: Bearer <gateway API key>
+      X-Shield-Token: Bearer <Keycloak user token with repository:read>
+      X-SPIFFE-ID / X-SPIFFE-CERT: caller workload identity
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON body"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON body"})
+
+    gateway_api_key = os.getenv("RUNTIME_SHIELD_GATEWAY_API_KEY", "")
+    if not is_gateway_api_key_configured(gateway_api_key):
+        return JSONResponse(status_code=503, content={"error": "Gateway API authentication is not configured."})
+    presented = extract_bearer_token(request.headers.get("Authorization"))
+    if not gateway_api_key_matches(gateway_api_key, presented):
+        return JSONResponse(status_code=401, content={"error": "A valid gateway API credential is required."})
+
+    user_token = (request.headers.get("X-Shield-Token") or "").strip()
+    if not user_token:
+        return JSONResponse(status_code=401, content={"error": "X-Shield-Token with a Keycloak user token is required."})
+    if not user_token.lower().startswith("bearer "):
+        user_token = "Bearer " + user_token
+    spiffe_id = (request.headers.get("X-SPIFFE-ID") or "").strip()
+    spiffe_cert = (request.headers.get("X-SPIFFE-CERT") or "").strip()
+    if not spiffe_id or not spiffe_cert:
+        return JSONResponse(status_code=400, content={"error": "X-SPIFFE-ID and X-SPIFFE-CERT are required."})
+
+    prompt = str(body.get("prompt") or "Read repository runtime-shield/demo inside OpenSandbox.")
+    repository = str(body.get("repository") or "runtime-shield/demo")
+    model = str(body.get("model") or "runtime-shield-agent")
+    if repository != "runtime-shield/demo":
+        return JSONResponse(status_code=400, content={"error": "Repository is not allowlisted."})
+
+    session_id = (request.headers.get("X-Session-ID") or f"demo-{uuid.uuid4().hex}").strip()
+    tool_call_id = f"call_{uuid.uuid4().hex}"
+    tool_arguments = {"repository": repository}
+    request_id = f"demo-{uuid.uuid4().hex}"
+
+    with agent_span(
+        "repository-read-demo",
+        attributes={
+            "gen_ai.agent.name": os.getenv("RUNTIME_SHIELD_AGENT_NAME", "runtime-shield"),
+            "gen_ai.conversation.id": session_id,
+            "runtime_shield.user": "redacted",
+            "runtime_shield.tool": SANDBOX_TOOL,
+        },
+    ) as agent:
+        llm_trace = begin_llm_span(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            stream=False,
+            provider="runtime_shield_mock",
+            server_url="http://runtime-shield.mock/v1/chat/completions",
+            conversation_id=session_id,
+            parent=agent,
+        )
+        tool_calls = [{
+            "id": tool_call_id,
+            "type": "function",
+            "function": {
+                "name": SANDBOX_TOOL,
+                "arguments": json.dumps(tool_arguments),
+            },
+        }]
+        finish_llm_span(
+            llm_trace,
+            output="",
+            tool_calls=tool_calls,
+            finish_reason="tool_calls",
+            usage={
+                "prompt_tokens": max(1, len(prompt) // 4),
+                "completion_tokens": 8,
+            },
+            estimated_tokens=True,
+        )
+
+        tool_request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {"name": SANDBOX_TOOL, "arguments": tool_arguments},
+        }
+        headers = {
+            "X-Shield-Token": user_token,
+            "X-SPIFFE-ID": spiffe_id,
+            "X-SPIFFE-CERT": spiffe_cert,
+            "X-Session-ID": session_id,
+            "Content-Type": "application/json",
+            **trace_headers(),
+        }
+        timeout_seconds = HITL_TIMEOUT_SECONDS + int(
+            os.getenv("OPENSANDBOX_TIMEOUT_SECONDS", "180")
+        ) + 30
+        try:
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                response = await client.post(
+                    "http://127.0.0.1:5001/v1/tool/execute",
+                    json=tool_request,
+                    headers=headers,
+                )
+            try:
+                data = response.json()
+            except Exception:
+                data = {}
+        except Exception as exc:
+            trace_id = current_trace_id()
+            log(f"Agent demo tool dispatch failed: {type(exc).__name__}")
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "trace_id": trace_id,
+                    "error": "Agent demo tool dispatch failed.",
+                    "agent": "repository-read-demo",
+                },
+            )
+
+        trace_id = current_trace_id()
+        if response.status_code != 200:
+            error = data.get("error") if isinstance(data, dict) else "Tool execution failed."
+            if isinstance(error, dict):
+                error = error.get("message", json.dumps(error))
+            return JSONResponse(
+                status_code=response.status_code,
+                content={
+                    "trace_id": trace_id,
+                    "agent": "repository-read-demo",
+                    "llm": {"model": model, "tool": SANDBOX_TOOL},
+                    "error": redact_text(str(error)),
+                },
+            )
+        result = data.get("result", data) if isinstance(data, dict) else data
+        return JSONResponse(
+            content={
+                "trace_id": trace_id,
+                "agent": "repository-read-demo",
+                "llm": {
+                    "model": model,
+                    "tool": SANDBOX_TOOL,
+                    "finish_reason": "tool_calls",
+                },
+                "tool": result,
+            }
+        )
 
 
 def _approval_admin_id(claims: dict) -> Optional[str]:
@@ -6206,6 +6575,29 @@ async def librechat_mcp_endpoint(request: Request):
                         "required": ["path", "content"],
                         "additionalProperties": False,
                     },
+                }, {
+                    "name": "github.read_repository",
+                    "description": "Read the fixed local Runtime Shield demo repository through the credential broker.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"repository": {"type": "string", "enum": ["runtime-shield/demo"]}},
+                        "required": ["repository"],
+                        "additionalProperties": False,
+                    },
+                }, {
+                    "name": "sandbox.read_repository",
+                    "description": (
+                        "Run the fixed repository read inside an isolated OpenSandbox "
+                        "sandbox. The sandbox receives no credential; OpenSandbox "
+                        "Credential Vault injects it at the egress sidecar. Requires "
+                        "administrator approval and repository:read."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"repository": {"type": "string", "enum": ["runtime-shield/demo"]}},
+                        "required": ["repository"],
+                        "additionalProperties": False,
+                    },
                 }],
             },
         })
@@ -6243,20 +6635,21 @@ async def librechat_mcp_endpoint(request: Request):
         )
 
     params = body.get("params")
-    if not isinstance(params, dict) or params.get("name") != "write_file":
+    if not isinstance(params, dict) or params.get("name") not in {"write_file", "github.read_repository", SANDBOX_TOOL}:
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": request_id, "error": {
-                "code": -32602, "message": "Only the write_file tool is available.",
+                "code": -32602, "message": "The requested Runtime Shield tool is unavailable.",
             }},
         )
+    requested_tool = params["name"]
 
     tool_request = {
         "jsonrpc": "2.0",
         "id": f"librechat-{uuid.uuid4().hex}",
         "method": "tools/call",
         "params": {
-            "name": "write_file",
+            "name": requested_tool,
             "arguments": params.get("arguments", {}),
         },
     }
@@ -6282,6 +6675,7 @@ async def librechat_mcp_endpoint(request: Request):
                     "Authorization": f"Bearer {token}",
                     "X-SPIFFE-ID": "spiffe://runtime-shield/llm-agent",
                     "X-SPIFFE-CERT": urllib.parse.quote(llm_svid_cert),
+                    **trace_headers(),
                 },
                 timeout=HITL_TIMEOUT_SECONDS + 15,
             )
@@ -6321,6 +6715,16 @@ async def librechat_mcp_endpoint(request: Request):
     return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
+def _verified_scope_list(claims: dict) -> list[str]:
+    """Return only scope claims from the already signature-verified JWT."""
+    raw = claims.get("scope", claims.get("scp", []))
+    if isinstance(raw, str):
+        return sorted({item for item in raw.split() if item})
+    if isinstance(raw, (list, tuple, set)):
+        return sorted({item for item in raw if isinstance(item, str) and item})
+    return []
+
+
 @dashboard_app.post("/v1/tool/execute")
 async def execute_tool_proxy(request: Request):
     global gateway_instance, nim_guard_instance, fraud_engine_instance
@@ -6343,6 +6747,8 @@ async def execute_tool_proxy(request: Request):
     params = body.get("params", {})
     tool_name = params.get("name", "")
     tool_args = params.get("arguments", {}) or {}
+    from src.credential_tools import registered_tool
+    credential_tool = registered_tool(tool_name)
 
     # --- CENTRALIZED LLM-AGNOSTIC RUNTIME GOVERNANCE: TOOL NORMALIZATION ---
     original_tool_name = tool_name
@@ -6383,7 +6789,7 @@ async def execute_tool_proxy(request: Request):
             body["params"]["name"] = tool_name
 
     # --- ZERO-TRUST DEFAULT-DENY FOR UNKNOWN/UNSUPPORTED TOOLS ---
-    if tool_name not in tool_map and tool_name not in HONEYPOT_TOOLS:
+    if tool_name not in tool_map and tool_name not in HONEYPOT_TOOLS and not credential_tool and not is_sandbox_tool(tool_name):
         reason = f"Zero-Trust Block: Unknown or unsupported tool call '{tool_name}' denied by default (Centralized Governance)"
         log(f"🚫 {reason}")
         dashboard_state.add_event({
@@ -6397,6 +6803,16 @@ async def execute_tool_proxy(request: Request):
         })
         return JSONResponse(status_code=403, content={"error": reason})
 
+    update_request_span(
+        f"mcp.tool_request {tool_name}",
+        {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": tool_name,
+            "runtime_shield.tool.name": tool_name,
+            "runtime_shield.sandbox_tool": is_sandbox_tool(tool_name),
+        },
+    )
+
     if tool_name in ("read_file", "write_file", "list_directory"):
         p_val = tool_args.get("path")
         if p_val and isinstance(p_val, str):
@@ -6406,7 +6822,8 @@ async def execute_tool_proxy(request: Request):
                 tool_args["path"] = norm_p
                 if "params" in body and "arguments" in body["params"]:
                     body["params"]["arguments"]["path"] = norm_p
-    workshop_docker_write = is_workshop_provider_write(tool_name, tool_args)
+    _provider_backend = os.getenv("RUNTIME_SHIELD_PROVIDER_BACKEND", "opensandbox").strip().lower()
+    workshop_docker_write = is_workshop_provider_write(tool_name, tool_args) and _provider_backend in {"legacy", "local"}
     req_id = body.get("id")
 
     if not req_id:
@@ -6608,11 +7025,13 @@ async def execute_tool_proxy(request: Request):
     policy_input = {
         "user": {
             "id": user_id or user_sub,
+            "sub": user_sub,
             "role": user_role,
-            "scopes": []  # Add actual scopes if available
+            "scopes": _verified_scope_list(claims),
         },
         "workload": {
-            "spiffe_id": spiffe_id
+            "spiffe_id": spiffe_id,
+            "id": spiffe_id,
         },
         "agent": {
             "id": spiffe_id,
@@ -6714,6 +7133,9 @@ async def execute_tool_proxy(request: Request):
             },
         )
 
+    if credential_tool and credential_tool["requires_hitl"]:
+        decision["risk_delta"] = max(10, decision.get("risk_delta", 0))
+
     # Integrate with Fraud Engine for risk score modification and deduplication
     class DummyDecision:
         def __init__(self, action, reason, name, risk_delta=None, quarantine=False):
@@ -6782,30 +7204,28 @@ async def execute_tool_proxy(request: Request):
         return JSONResponse(status_code=403, content={"error": f"Tool blocked by policy: {decision['reason']}"})
 
     jit_token = None
-    if tool_name != "fetch_url" and tool_name not in VULN_MCP_UPSTREAM:
+    required_scope = None
+    provider_name = None
+    token_to_exchange = token
+    if tool_name != "fetch_url" and tool_name not in VULN_MCP_UPSTREAM and not credential_tool and not is_sandbox_tool(tool_name):
         required_scope = scope_map.get(tool_name)
         provider_name = tool_map.get(tool_name, "unknown")
-        token_to_exchange = token
         if not token_to_exchange and local_dev_mode:
             token_to_exchange = os.getenv("KEYCLOAK_TOKEN", "").strip("'\"")
 
         if not token_to_exchange:
             raise HTTPException(status_code=401, detail="No Keycloak authentication token provided")
 
-        try:
-            log(f"🔑 REST Proxy: Performing JIT exchange for tool '{tool_name}' and provider '{provider_name}' before approval...")
-            jit_token = jit_manager.exchange_token(token_to_exchange, required_scope, provider_name)
-            log("🔑 REST Proxy: JIT exchange successful.")
-        except Exception as e:
-            log(f"❌ JIT Token exchange failed before approval: {e}")
-            return JSONResponse(status_code=403, content={"error": f"Security JIT token exchange failed: {e}"})
-
     # --- HUMAN IN THE LOOP (HITL) APPROVAL INTERCEPTION ---
     HIGH_RISK_TOOLS = {"write_file", "keycloak_revoke_user_sessions", "keycloak_quarantine_user", "ScanSecrets"}
     is_high_risk = (
-        tool_name in HIGH_RISK_TOOLS or 
-        decision.get("risk_delta", 0) >= 10 or
-        decision.get("quarantine", False)
+        bool(is_sandbox_tool(tool_name))
+        or bool(credential_tool and credential_tool["requires_hitl"])
+        or (
+            tool_name in HIGH_RISK_TOOLS
+            or decision.get("risk_delta", 0) >= 10
+            or decision.get("quarantine", False)
+        )
     )
     
     if is_high_risk:
@@ -6839,19 +7259,35 @@ async def execute_tool_proxy(request: Request):
             "timestamp": time.time()
         })
         
+        hitl_span = begin_operation_span(
+            "hitl.wait",
+            attributes={
+                "hitl.tool": tool_name,
+                "hitl.req_id": req_id,
+                "hitl.user_role": user_role,
+                "hitl.risk_score": decision.get("risk_delta", 10),
+            },
+        )
         try:
             # Wait for admin approval before failing closed.
             await asyncio.wait_for(event.wait(), timeout=HITL_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             log(f"❌ [HITL] Approval timeout for request {req_id}. Denying action (fail-closed).")
             pending_approvals.pop(req_id, None)
+            finish_operation_span(
+                hitl_span,
+                attributes={"hitl.decision": "timeout"},
+                error=TimeoutError("HITL approval timeout"),
+            )
             return JSONResponse(status_code=403, content={"error": "HITL Approval Timeout. Action denied."})
             
         approval_state = pending_approvals.pop(req_id, None)
         if not approval_state or approval_state["decision"] != "approve":
             log(f"🚫 [HITL] Admin DENIED/BLOCKED execution of tool '{tool_name}' (req_id={req_id})")
+            finish_operation_span(hitl_span, attributes={"hitl.decision": "deny"})
             return JSONResponse(status_code=403, content={"error": "Action denied by administrator approval."})
             
+        finish_operation_span(hitl_span, attributes={"hitl.decision": "approve"})
         log(f"✅ [HITL] Admin APPROVED execution of tool '{tool_name}' (req_id={req_id}). Resuming...")
 
         # == SANDBOX FAIL-CLOSED GATE (Phase 2 fix) ================================
@@ -6925,6 +7361,192 @@ async def execute_tool_proxy(request: Request):
                 "session_id": session_id,
                 "timestamp": time.time(),
             })
+        elif credential_tool:
+            try:
+                async with httpx.AsyncClient(timeout=2.0) as _egress_health_client:
+                    _egress_health_response = await _egress_health_client.get(
+                        os.getenv("RUNTIME_SHIELD_EGRESS_URL", "http://credential-egress:8090").rstrip("/") + "/health"
+                    )
+                    _egress_health_response.raise_for_status()
+                dashboard_state.add_event({
+                    "action": "sandbox_verified",
+                    "tool": tool_name,
+                    "agent": spiffe_id,
+                    "req_id": req_id,
+                    "user_id": user_id,
+                    "user_role": user_role,
+                    "hitl_decision": "approve",
+                    "required_sandbox": "isolated-egress-service",
+                    "actual_execution_environment": "credential-egress",
+                    "sandbox_available": True,
+                    "execution_decision": "execute_in_isolated_egress",
+                    "reason": "Dedicated egress service health verified after HITL approval.",
+                    "severity": "info",
+                    "stage": "sandbox-enforcement",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                })
+            except Exception:
+                return JSONResponse(status_code=503, content={"error": "Isolated credential egress is unavailable."})
+        elif is_sandbox_tool(tool_name):
+            try:
+                _backend = selected_backend()
+                if _backend == "opensandbox":
+                    _sb_health = opensandbox_health_check()
+                    _required_sandbox = "opensandbox"
+                    _actual_environment = "opensandbox"
+                    _sandbox_reason = "OpenSandbox lifecycle server verified after HITL approval."
+                    _extra_sandbox = {
+                        "opensandbox_server": _sb_health.get("server_url", ""),
+                    }
+                else:
+                    async with httpx.AsyncClient(timeout=2.0) as _egress_health_client:
+                        _egress_health_response = await _egress_health_client.get(
+                            os.getenv("RUNTIME_SHIELD_EGRESS_URL", "http://credential-egress:8090").rstrip("/") + "/health"
+                        )
+                        _egress_health_response.raise_for_status()
+                    _required_sandbox = "isolated-egress-service"
+                    _actual_environment = "local-broker"
+                    _sandbox_reason = "Local broker/egress fallback verified after HITL approval."
+                    _extra_sandbox = {}
+                dashboard_state.add_event({
+                    "action": "sandbox_verified",
+                    "tool": tool_name,
+                    "agent": spiffe_id,
+                    "req_id": req_id,
+                    "user_id": user_id,
+                    "user_role": user_role,
+                    "hitl_decision": "approve",
+                    "required_sandbox": _required_sandbox,
+                    "actual_execution_environment": _actual_environment,
+                    "sandbox_available": True,
+                    "execution_decision": "execute_in_sandbox",
+                    "failure_reason": None,
+                    "reason": _sandbox_reason,
+                    "severity": "info",
+                    "stage": "sandbox-enforcement",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                    **_extra_sandbox,
+                })
+            except OpenSandboxUnavailable as _sb_err:
+                _block_msg = redact_text(str(_sb_err))
+                log(f"[SANDBOX ENFORCER] BLOCKED OpenSandbox tool '{tool_name}' (req_id={req_id}): {_block_msg}")
+                dashboard_state.add_event({
+                    "action": "sandbox_block",
+                    "tool": tool_name,
+                    "agent": spiffe_id,
+                    "req_id": req_id,
+                    "user_id": user_id,
+                    "user_role": user_role,
+                    "hitl_decision": "approve",
+                    "required_sandbox": "opensandbox",
+                    "actual_execution_environment": "none",
+                    "sandbox_available": False,
+                    "execution_decision": "blocked_sandbox_unavailable",
+                    "failure_reason": _block_msg,
+                    "reason": _block_msg,
+                    "severity": "critical",
+                    "stage": "sandbox-enforcement",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                })
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "Sandbox unavailable: high-risk action blocked after HITL approval.",
+                        "detail": _block_msg,
+                        "tool": tool_name,
+                        "req_id": req_id,
+                    },
+                )
+            except Exception as _sb_err:
+                _block_msg = redact_text(f"Sandbox verification failed ({type(_sb_err).__name__})")
+                dashboard_state.add_event({
+                    "action": "sandbox_block",
+                    "tool": tool_name,
+                    "agent": spiffe_id,
+                    "req_id": req_id,
+                    "user_id": user_id,
+                    "user_role": user_role,
+                    "hitl_decision": "approve",
+                    "required_sandbox": "opensandbox",
+                    "actual_execution_environment": "none",
+                    "sandbox_available": False,
+                    "execution_decision": "blocked_sandbox_unavailable",
+                    "failure_reason": _block_msg,
+                    "reason": _block_msg,
+                    "severity": "critical",
+                    "stage": "sandbox-enforcement",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                })
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "Sandbox unavailable: high-risk action blocked after HITL approval.", "detail": _block_msg},
+                )
+        elif _provider_backend == "opensandbox" and provider_name not in (None, "", "unknown"):
+            _provider_proc = mcp_processes.get(provider_name)
+            _provider_alive = bool(
+                _provider_proc is not None
+                and (
+                    _provider_proc.is_alive()
+                    if hasattr(_provider_proc, "is_alive")
+                    else _provider_proc.poll() is None
+                )
+            )
+            if not _provider_alive:
+                _block_msg = f"OpenSandbox provider '{provider_name}' is not running."
+                log(f"[SANDBOX ENFORCER] BLOCKED tool '{tool_name}': {_block_msg}")
+                dashboard_state.add_event({
+                    "action": "sandbox_block",
+                    "tool": tool_name,
+                    "agent": spiffe_id,
+                    "req_id": req_id,
+                    "user_id": user_id,
+                    "user_role": user_role,
+                    "hitl_decision": "approve",
+                    "required_sandbox": "opensandbox-provider",
+                    "actual_execution_environment": "none",
+                    "sandbox_available": False,
+                    "execution_decision": "blocked_sandbox_unavailable",
+                    "failure_reason": _block_msg,
+                    "reason": _block_msg,
+                    "severity": "critical",
+                    "stage": "sandbox-enforcement",
+                    "session_id": session_id,
+                    "timestamp": time.time(),
+                })
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "Sandbox unavailable: high-risk action blocked after HITL approval.",
+                        "detail": _block_msg,
+                        "tool": tool_name,
+                        "req_id": req_id,
+                    },
+                )
+            dashboard_state.add_event({
+                "action": "sandbox_verified",
+                "tool": tool_name,
+                "agent": spiffe_id,
+                "req_id": req_id,
+                "user_id": user_id,
+                "user_role": user_role,
+                "hitl_decision": "approve",
+                "required_sandbox": "opensandbox-provider",
+                "actual_execution_environment": "opensandbox",
+                "sandbox_available": True,
+                "execution_decision": "execute_in_sandbox",
+                "sandbox_profile": getattr(getattr(_provider_proc, "profile", None), "name", "standard"),
+                "sandbox_id": getattr(_provider_proc, "sandbox_id", ""),
+                "provider_name": provider_name,
+                "reason": "OpenSandbox provider sandbox verified after HITL approval.",
+                "severity": "info",
+                "stage": "sandbox-enforcement",
+                "session_id": session_id,
+                "timestamp": time.time(),
+            })
         elif requires_sandbox_isolation(tool_name, _risk_delta_for_gate):
             try:
                 _sandbox_status = SandboxEnforcer.verify_for_high_risk(
@@ -6949,6 +7571,8 @@ async def execute_tool_proxy(request: Request):
                     "sandbox_type": _sandbox_status.effective_sandbox.value,
                     "docker_reachable": _sandbox_status.docker_daemon_reachable,
                     "gvisor_available": _sandbox_status.gvisor_configured_in_docker,
+                    "bwrap_available": _sandbox_status.bwrap_found,
+                    "user_namespaces_supported": _sandbox_status.user_namespaces_supported,
                     "reason": "Sandbox verified after HITL approval. Execution authorised.",
                     "severity": "info",
                     "stage": "sandbox-enforcement",
@@ -6992,6 +7616,108 @@ async def execute_tool_proxy(request: Request):
                     },
                 )
         # == END SANDBOX GATE =======================================================
+
+    # Exchange only after approval and sandbox checks so the provider-bound
+    # token is fresh and cannot outlive a denied or timed-out approval.
+    if provider_name:
+        try:
+            jit_token = jit_manager.exchange_token(token_to_exchange, required_scope, provider_name)
+        except Exception:
+            log(f"JIT exchange rejected for provider {provider_name!r}; execution denied.")
+            return JSONResponse(status_code=403, content={"error": "Provider authorization failed."})
+
+    if is_sandbox_tool(tool_name):
+        tool_span = begin_tool_span(tool_name, tool_args)
+        try:
+            result = await execute_repository_read(
+                str(tool_args.get("repository", "")),
+                str(req_id),
+                parent_span=tool_span,
+                risk_delta=_risk_delta_for_gate,
+            )
+            public = result.public()
+            response_body = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(public)}]},
+            }
+            safe = presidio_redact(json.dumps(response_body), is_admin=(user_role == "admin"))
+            finish_tool_span(tool_span, result=public)
+            dashboard_state.add_event({
+                "action": "allow",
+                "tool": tool_name,
+                "agent": spiffe_id,
+                "req_id": req_id,
+                "user_id": user_id,
+                "user_role": user_role,
+                "hitl_decision": "approve",
+                "actual_execution_environment": result.backend,
+                "sandbox_id": result.sandbox_id,
+                "execution_outcome": "success",
+                "execution_success": True,
+                "reason": "OpenSandbox credential-vault repository read completed.",
+                "severity": "info",
+                "stage": "sandbox-execution",
+                "session_id": session_id,
+                "timestamp": time.time(),
+            })
+            return JSONResponse(content=json.loads(safe))
+        except OpenSandboxUnavailable as exc:
+            finish_tool_span(tool_span, error=exc)
+            dashboard_state.add_event({
+                "action": "sandbox_block",
+                "tool": tool_name,
+                "agent": spiffe_id,
+                "req_id": req_id,
+                "user_id": user_id,
+                "user_role": user_role,
+                "hitl_decision": "approve",
+                "actual_execution_environment": "none",
+                "execution_success": False,
+                "reason": redact_text(str(exc)),
+                "severity": "critical",
+                "stage": "sandbox-execution",
+                "session_id": session_id,
+                "timestamp": time.time(),
+            })
+            return JSONResponse(status_code=503, content={"error": "OpenSandbox runtime unavailable."})
+        except OpenSandboxExecutionError as exc:
+            finish_tool_span(tool_span, error=exc)
+            dashboard_state.add_event({
+                "action": "deny",
+                "tool": tool_name,
+                "agent": spiffe_id,
+                "req_id": req_id,
+                "user_id": user_id,
+                "user_role": user_role,
+                "hitl_decision": "approve",
+                "actual_execution_environment": "opensandbox",
+                "execution_success": False,
+                "reason": redact_text(str(exc)),
+                "severity": "high",
+                "stage": "sandbox-execution",
+                "session_id": session_id,
+                "timestamp": time.time(),
+            })
+            return JSONResponse(status_code=502, content={"error": "OpenSandbox execution failed."})
+        except Exception as exc:
+            finish_tool_span(tool_span, error=exc)
+            return JSONResponse(status_code=502, content={"error": "OpenSandbox execution failed."})
+
+    if credential_tool:
+        from src.credential_tools import execute_registered_tool
+        try:
+            result = await execute_registered_tool(tool_name, tool_args, str(req_id))
+            response_body = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(result)}]},
+            }
+            safe = presidio_redact(json.dumps(response_body), is_admin=(user_role == "admin"))
+            return JSONResponse(content=json.loads(safe))
+        except Exception as exc:
+            log(f"Credential-backed tool execution failed for registered tool {tool_name!r}: {type(exc).__name__}: {exc}")
+            return JSONResponse(status_code=502, content={"error": "Credential-backed operation failed."})
 
     if workshop_docker_write:
         try:
@@ -7147,6 +7873,7 @@ async def execute_tool_proxy(request: Request):
         "requiredScope": required_scope,
         "requiredRole": user_role,
         "workloadSpiffeId": spiffe_id,
+        "expectedWorkloadId": os.getenv("RUNTIME_SHIELD_JIT_WORKLOAD_ID", "spiffe://runtime-shield/bridge"),
         "trustedWorkload": True,
         "source": "bridge-rest"
     }
@@ -7178,6 +7905,9 @@ async def execute_tool_proxy(request: Request):
         except asyncio.TimeoutError:
             log(f"❌ Timeout waiting for sandboxed tool '{tool_name}' response (req_id={req_id})")
             return JSONResponse(status_code=504, content={"error": "Tool execution timeout"})
+        except (BrokenPipeError, ValueError) as run_err:
+            log(f"❌ Sandboxed provider became unavailable ({type(run_err).__name__})")
+            return JSONResponse(status_code=503, content={"error": "Sandbox provider is unavailable."})
         except Exception as run_err:
             log(f"❌ Error during sandboxed REST execution ({type(run_err).__name__})")
             return JSONResponse(status_code=500, content={"error": "Tool execution failed"})
@@ -7337,9 +8067,21 @@ def main():
     WORKSPACE_DIR = os.path.join(PROJECT_DIR, "secure-experiment-zone")
 
     if not os.path.exists(WORKSPACE_DIR):
-        os.makedirs(WORKSPACE_DIR)
+        try:
+            os.makedirs(WORKSPACE_DIR)
+        except OSError as _ws_err:
+            log(f"⚠️ Could not create workspace dir '{WORKSPACE_DIR}' "
+                f"(read-only workspace mount is expected in Docker): {_ws_err}")
 
-    os.makedirs(os.path.join(WORKSPACE_DIR, "claude-desktop"), exist_ok=True)
+    # In the Docker deployment the workspace is bind-mounted READ-ONLY into the
+    # gateway (docker-compose.yml) — writes belong to the dedicated
+    # filesystem-provider container. Never let this startup nicety crash the
+    # bridge on a read-only filesystem (EROFS).
+    try:
+        os.makedirs(os.path.join(WORKSPACE_DIR, "claude-desktop"), exist_ok=True)
+    except OSError as _ws_err:
+        log(f"⚠️ Could not create '{WORKSPACE_DIR}/claude-desktop' "
+            f"(read-only workspace mount is expected in Docker): {_ws_err}")
 
     server_cmd = ["node", NODE_SERVER_PATH]
 
@@ -7457,6 +8199,15 @@ def main():
         try:
             proxy_port = int(os.getenv("SHIELD_PROXY_PORT", "5001"))
             from mcp_firewall.dashboard.app import app as dashboard_app
+            # OpenLIT/OTel must initialise before uvicorn starts serving.
+            # Failure is logged and never blocks enforcement.
+            try:
+                if init_observability(dashboard_app):
+                    log("🔎 OpenTelemetry/OpenLIT tracing active for the gateway")
+                else:
+                    log("ℹ️ OpenTelemetry/OpenLIT tracing is disabled or unavailable")
+            except Exception as _otel_error:
+                log(f"⚠️ OpenTelemetry initialization failed: {type(_otel_error).__name__}")
             from fastapi.middleware.cors import CORSMiddleware
             dashboard_app.add_middleware(
                 CORSMiddleware,
@@ -8857,6 +9608,14 @@ setInterval(() => {
             provider_env["SPIFFE_ENABLED"] = "true" if spiffe_cfg["enabled"] else "false"
             provider_env["RUNTIME_ROLE"] = DEFAULT_ROLE
             provider_env["PROVIDER_NAME"] = provider
+            # Local development relies on the HS256 mock-JIT path implemented
+            # by the provider wrappers (src/tools/rbac.ts). Propagate the
+            # explicit dev switch so the sandboxed provider accepts the
+            # bridge-minted mock token; production leaves it unset/false.
+            provider_env["LOCAL_DEV_MODE"] = os.getenv("LOCAL_DEV_MODE", "false")
+            if os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER", "false").lower() == "true":
+                provider_env["HOME"] = "/tmp"
+                provider_env["TMPDIR"] = "/tmp"
             
             # Pass Spire/Spiffe variables to stdio subprocesses for workload attestation
             for k in ["SPIRE_AGENT_SOCKET", "SPIFFE_SVID_PATH", "SPIFFE_BUNDLE_PATH", "SPIFFE_BRIDGE_ID", "SPIFFE_SERVER_ID"]:
@@ -8865,19 +9624,19 @@ setInterval(() => {
                     provider_env[k] = val
             
             if provider == "keycloak-provider":
-                # Keep user-login credentials out of the provider; its Admin API
-                # client-credentials grant uses the dedicated JIT service account.
+                # The confidential client secret stays in the gateway. The provider
+                # receives only public JWKS configuration and a short-lived,
+                # provider-bound JIT token per call. Never put the client secret
+                # in the OpenSandbox environment.
                 for k in ("KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_JWKS_URL", "KEYCLOAK_TOKEN_URL",
                           "SPIFFE_BRIDGE_ID", "SPIFFE_SERVER_ID", "SPIFFE_SVID_PATH", "SPIFFE_BUNDLE_PATH"):
                     val = os.getenv(k)
                     if val is not None:
                         provider_env[k] = val
-                provider_env["KEYCLOAK_CLIENT_ID"] = "runtime-shield-jit"
-                jit_client_secret = os.getenv("RUNTIME_SHIELD_JIT_CLIENT_SECRET")
-                if jit_client_secret:
-                    provider_env["KEYCLOAK_CLIENT_SECRET"] = jit_client_secret
-                else:
-                    log("❌ RUNTIME_SHIELD_JIT_CLIENT_SECRET is required for the Keycloak provider's service-account login.")
+                provider_env["KEYCLOAK_CLIENT_ID"] = os.getenv(
+                    "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID",
+                    "runtime-shield-keycloak-provider",
+                )
             elif provider == "filesystem-provider":
                 # filesystem-provider gets NO Keycloak secrets and NO NVIDIA API keys, but needs public Keycloak URL and Realm for JIT token verification!
                 for k in ["KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER_URL", "KEYCLOAK_CLIENT_ID"]:
@@ -8885,14 +9644,25 @@ setInterval(() => {
                     if val is not None:
                         provider_env[k] = val
             
-            proc = launch_sandboxed_node(
-                cmd,
-                cwd=PROJECT_DIR,
-                env=provider_env,
-                allowed_paths=[WORKSPACE_DIR],
-                provider_name=provider
-            )
-            mcp_processes[provider] = proc
+            extra_paths, extra_env = provider_runtime_overrides(provider)
+            provider_env.update(extra_env)
+            try:
+                proc = launch_sandboxed_node(
+                    cmd,
+                    cwd=PROJECT_DIR,
+                    env=provider_env,
+                    allowed_paths=[WORKSPACE_DIR] + extra_paths,
+                    provider_name=provider
+                )
+                mcp_processes[provider] = proc
+            except Exception as sandbox_error:
+                # Do not crash the gateway when the OpenSandbox control plane is
+                # unavailable. The provider stays absent, so every tool routed
+                # to it fails closed with HTTP 503 at execution time.
+                log(
+                    f"🚫 [PROVIDER SANDBOX UNAVAILABLE] '{provider}' was not started "
+                    f"({type(sandbox_error).__name__}); its tools will fail closed."
+                )
         elif transport == "sse":
             url = r.get("url")
             log(f"🚀 Registered Remote SSE MCP Provider [{provider}] connected to {url}")
@@ -9707,6 +10477,9 @@ setInterval(() => {
         sys.exit(0)
 
     signal.signal(signal.SIGINT, cleanup)
+    # Docker sends SIGTERM on stop. Destroy OpenSandbox provider sandboxes
+    # instead of leaving orphaned remote containers until their TTL expires.
+    signal.signal(signal.SIGTERM, cleanup)
 
     # =========================
     # START THREADS

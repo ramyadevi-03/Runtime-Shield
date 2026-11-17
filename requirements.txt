@@ -38,7 +38,7 @@ sse-starlette==3.3.3
 starlette==1.0.0
 typing-extensions==4.15.0
 typing-inspection==0.4.2
-urllib3==2.6.3
+urllib3==2.8.0
 uvicorn==0.42.0
 websockets==16.0
 mcpwn==0.1.0
@@ -49,3 +49,15 @@ spacy==3.8.16
 thinc==8.3.13
 preshed==3.0.15
 pymongo>=4.6.0
+
+# Observability (OpenLIT + OpenTelemetry) and remote agent sandboxing.
+openlit==1.45.0
+opensandbox==1.2.1
+openai==2.54.0
+anthropic==0.125.0
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp==1.45.2
+opentelemetry-semantic-conventions==0.66b2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-httpx==0.66b2

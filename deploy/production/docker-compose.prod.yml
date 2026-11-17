@@ -1,0 +1,240 @@
+# Production overlay for the Runtime Shield Docker Compose stack.
+#
+# Usage:
+#   docker compose \
+#     -f docker-compose.yml \
+#     -f deploy/production/docker-compose.prod.yml \
+#     up -d --build
+#
+# The overlay:
+#   - publishes only the Caddy edge ports (80/443);
+#   - uses PostgreSQL for Keycloak and authenticated MongoDB;
+#   - disables the local OpenSandbox Docker-socket server and demo upstreams;
+#   - points the gateway at a remote OpenSandbox lifecycle server;
+#   - adds TLS termination and edge protection with Caddy.
+#
+# It does not change application code or policy.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  keycloak:
+    command: ["start"]
+    user: "1000:1000"
+    ports: !reset []
+    expose:
+      - "8080"
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${KEYCLOAK_DB_NAME:-keycloak}
+      KC_DB_USERNAME: ${KEYCLOAK_DB_USER:-keycloak}
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set KEYCLOAK_DB_PASSWORD}
+      KC_HOSTNAME: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      KC_HOSTNAME_STRICT: "true"
+      KC_PROXY_HEADERS: xforwarded
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_HTTPS_KEY_STORE_FILE: ""
+      KC_HTTPS_KEY_STORE_PASSWORD: ""
+      KC_LOG_LEVEL: info
+    volumes: !reset []
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    logging: *default-logging
+    mem_limit: 1g
+    cpus: 1.0
+    restart: always
+
+  keycloak-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${KEYCLOAK_DB_NAME:-keycloak}
+      POSTGRES_USER: ${KEYCLOAK_DB_USER:-keycloak}
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?set KEYCLOAK_DB_PASSWORD}
+    volumes:
+      - keycloak-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    logging: *default-logging
+    mem_limit: 512m
+    cpus: 0.50
+    networks: [default]
+    restart: always
+
+  mongodb:
+    command: ["mongod", "--auth"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet -u $${MONGO_INITDB_ROOT_USERNAME} -p $${MONGO_INITDB_ROOT_PASSWORD} --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    logging: *default-logging
+    mem_limit: 1g
+    cpus: 1.0
+    restart: always
+
+  gateway:
+    ports: !reset []
+    expose:
+      - "5001"
+      - "9090"
+      - "5002"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}:host-gateway"
+    environment:
+      KEYCLOAK_ISSUER_URL: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}/realms/${KEYCLOAK_REALM:-master}
+      KEYCLOAK_JWKS_URL: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}/realms/${KEYCLOAK_REALM:-master}/protocol/openid-connect/certs
+      KEYCLOAK_TOKEN_URL: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}/realms/${KEYCLOAK_REALM:-master}/protocol/openid-connect/token
+      KEYCLOAK_CA_BUNDLE: ""
+      RUNTIME_SHIELD_SANDBOX_BACKEND: opensandbox
+      RUNTIME_SHIELD_PROVIDER_BACKEND: opensandbox
+      OPENSANDBOX_PROVIDER_KEYCLOAK_URL: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      OPENSANDBOX_PROVIDER_USE_SERVER_PROXY: "true"
+      OPENSANDBOX_PROVIDER_SERVICE_HOST: auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      OPENSANDBOX_PROVIDER_SERVICE_IP: ${OPENSANDBOX_PROVIDER_SERVICE_IP:-}
+      OPENSANDBOX_SERVER_URL: ${OPENSANDBOX_SERVER_URL:?set OPENSANDBOX_SERVER_URL}
+      OPENSANDBOX_SERVER_API_KEY: ${OPENSANDBOX_SERVER_API_KEY:?set OPENSANDBOX_SERVER_API_KEY}
+      OPENSANDBOX_VAULT_DEMO_TOKEN: ${OPENSANDBOX_VAULT_DEMO_TOKEN:?set OPENSANDBOX_VAULT_DEMO_TOKEN}
+      OPENSANDBOX_VAULT_TARGET_HOST: ${OPENSANDBOX_VAULT_TARGET_HOST:?set OPENSANDBOX_VAULT_TARGET_HOST}
+      OPENSANDBOX_VAULT_TARGET_IP: ${OPENSANDBOX_VAULT_TARGET_IP:?set OPENSANDBOX_VAULT_TARGET_IP}
+      OPENSANDBOX_VAULT_TARGET_PORT: ${OPENSANDBOX_VAULT_TARGET_PORT:-443}
+      RUNTIME_SHIELD_OTEL_ENVIRONMENT: production
+      RUNTIME_SHIELD_OTEL_CAPTURE_CONTENT: "false"
+      MONGO_URI: mongodb://${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD}@mongodb:27017/LibreChat?authSource=admin
+    depends_on: !override
+      - keycloak
+      - spire-agent
+      - opa
+      - opa-proxy
+      - mongodb
+      - otel-collector
+      - opensandbox-provider-image
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',5001),2); s.close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    logging: *default-logging
+    restart: always
+
+  chatbot:
+    ports: !reset []
+    expose:
+      - "3080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}:host-gateway"
+    environment:
+      DOMAIN_CLIENT: https://chat.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      DOMAIN_SERVER: https://chat.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      MONGO_URI: mongodb://${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD}@mongodb:27017/LibreChat?authSource=admin
+      OPENID_ISSUER: https://auth.${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}/realms/${KEYCLOAK_REALM:-master}
+      ALLOW_REGISTRATION: "false"
+      ALLOW_EMAIL_LOGIN: "false"
+      ALLOW_SOCIAL_LOGIN: "true"
+      ALLOW_SOCIAL_REGISTRATION: "false"
+      DEBUG_OPENID_REQUESTS: "false"
+      NODE_EXTRA_CA_CERTS: ""
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    logging: *default-logging
+    mem_limit: 1g
+    cpus: 1.0
+    restart: always
+
+  openlit:
+    ports: !reset []
+    expose:
+      - "3000"
+    logging: *default-logging
+    mem_limit: 1g
+    cpus: 1.0
+    restart: always
+
+  clickhouse:
+    ports: !reset []
+    logging: *default-logging
+    mem_limit: 2g
+    cpus: 1.0
+    restart: always
+
+  otel-collector:
+    ports: !reset []
+    expose:
+      - "4317"
+      - "4318"
+      - "13133"
+    logging: *default-logging
+    restart: always
+
+  filesystem-provider:
+    logging: *default-logging
+    restart: always
+
+  opensandbox-server:
+    profiles: ["demo"]
+
+  vault-upstream:
+    profiles: ["demo"]
+
+  dummy-upstream:
+    profiles: ["demo-tools"]
+
+  credential-egress:
+    profiles: ["demo-tools"]
+
+  edge:
+    image: caddy:2.8-alpine
+    environment:
+      RUNTIME_SHIELD_DOMAIN: ${RUNTIME_SHIELD_DOMAIN:?set RUNTIME_SHIELD_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
+      OPENLIT_BASIC_AUTH_USER: ${OPENLIT_BASIC_AUTH_USER:?set OPENLIT_BASIC_AUTH_USER}
+      OPENLIT_BASIC_AUTH_HASH: ${OPENLIT_BASIC_AUTH_HASH:?set OPENLIT_BASIC_AUTH_HASH}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/production/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    mem_limit: 256m
+    cpus: 0.50
+    depends_on:
+      - chatbot
+      - gateway
+      - keycloak
+      - openlit
+    networks: [default]
+    restart: always
+
+volumes:
+  keycloak-db-data:
+  caddy-data:
+  caddy-config:

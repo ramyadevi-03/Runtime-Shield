@@ -1,614 +1,404 @@
-# 🛡️ Runtime Shield: Centralized Runtime Governance for Agentic Systems
+# Runtime Shield
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Node.js 20+](https://img.shields.io/badge/node-20+-green.svg)](https://nodejs.org/)
-[![Docker runc](https://img.shields.io/badge/container-Docker%20runc-2496ED.svg)](https://www.docker.com/)
-[![OPA Rego](https://img.shields.io/badge/policy-OPA%20Rego-gray.svg)](https://www.openpolicyagent.org/)
-[![Keycloak](https://img.shields.io/badge/IAM-Keycloak%20OIDC-red.svg)](https://www.keycloak.org/)
-[![Security Tests](https://img.shields.io/badge/tests-9%2F9%20passed%20(fail--closed)-brightgreen.svg)]()
+Runtime Shield is an identity-aware security gateway between AI agents and the tools they call. It checks the user, the workload, the policy, human approval, the sandbox and the credential boundary before any tool runs.
 
-> **The Single Consolidated Reference & Operational Guide for Runtime Shield.**  
-> Grounded strictly in verified code, observable runtime behavior, and actual container capabilities. No overstated claims: what is working is detailed as working; what is blocked or fail-closed is clearly documented as such.
+The local Compose deployment starts the standard **lifecycle server** (`opensandbox-server`). The gateway does not start the lifecycle server itself; it creates **sandboxes** through that server. High and critical profiles point at additional lifecycle-server deployments, each with its own OpenSandbox runtime profile.
+
+**OpenSandbox is the primary execution plane.** Every local MCP provider gets its own OpenSandbox sandbox, created through the lifecycle API. The same code path works with a local OpenSandbox server and a remote one. The old Docker/bubblewrap/nsjail/Windows tiers remain only as an explicit development fallback.
 
 ---
 
-## 📑 Table of Contents
-
-1. [Executive Summary & Verified Scope](#1-executive-summary--verified-scope)
-2. [End-to-End Governance Architecture](#2-end-to-end-governance-architecture)
-3. [Multi-Layer Security Controls (What Is Actually Implemented)](#3-multi-layer-security-controls-what-is-actually-implemented)
-   - [Layer 1: Infrastructure Isolation & Fail-Closed Enforcement](#layer-1-infrastructure-isolation--fail-closed-enforcement)
-   - [Layer 2: Dual-Factor Identity (Keycloak OIDC + SPIFFE X.509)](#layer-2-dual-factor-identity)
-   - [Layer 3: Policy Enforcement & Semantic Cache (OPA Rego + spaCy)](#layer-3-policy-enforcement--semantic-cache)
-   - [Layer 4: Tool Normalization & Behavioral Fraud Traps](#layer-4-tool-normalization--behavioral-fraud-traps)
-   - [Layer 4.5: Human-In-The-Loop (HITL) Approval Gate](#layer-45-human-in-the-loop-hitl-approval-gate)
-   - [Layer 5: In-Flight Privacy & Redaction (Microsoft Presidio)](#layer-5-in-flight-privacy--redaction)
-4. [Runtime Verification & Truth Table](#4-runtime-verification--truth-table)
-   - [Component Verification Status](#component-verification-status)
-   - [Isolation Reality: gVisor vs. Dedicated Docker runc vs. Windows Sandbox](#isolation-reality-gvisor-vs-dedicated-docker-runc-vs-windows-sandbox)
-   - [Automated Security Test Suite (9/9 Passed)](#automated-security-test-suite)
-5. [Hands-On Workshop & Live Demonstration Runbook](#5-hands-on-workshop--live-demonstration-runbook)
-   - [Prerequisites](#prerequisites)
-   - [Step 1: Clone & Local Setup](#step-1-clone--local-setup)
-   - [Step 2: Environment Configuration (.env)](#step-2-environment-configuration-env)
-   - [Step 3: Generate Local Certificates](#step-3-generate-local-certificates)
-   - [Step 4: Launching the Stack](#step-4-launching-the-stack)
-   - [Step 5: Account Preparation (Admin vs. Requester)](#step-5-account-preparation-admin-vs-requester)
-   - [Demo 1: Approved File Write in Dedicated Docker runc Provider](#demo-1-approved-file-write-in-dedicated-docker-runc-provider)
-   - [Demo 2: Approved Action + Unavailable Sandbox -> Fail-Closed Block (HTTP 503)](#demo-2-approved-action--unavailable-sandbox---fail-closed-block-http-503)
-   - [Demo 3: Administrative Denial & Timeout Protection](#demo-3-administrative-denial--timeout-protection)
-   - [Demo 4: Directory Traversal & Honeypot Traps](#demo-4-directory-traversal--honeypot-traps)
-   - [Demo 5: Outbound PII Redaction](#demo-5-outbound-pii-redaction)
-   - [Reset & Teardown Procedures](#reset--teardown-procedures)
-6. [2-Day AI Security Workshop Syllabus](#6-2-day-ai-security-workshop-syllabus)
-7. [Repository File Index](#7-repository-file-index)
-8. [API & Telemetry Reference](#8-api--telemetry-reference)
-
----
-
-## 1. Executive Summary & Verified Scope
-
-**Runtime Shield** is an identity-aware, centralized governance gateway (`bridge.py`) that mediates interactions between autonomous AI agents (such as LibreChat, Claude Desktop, or custom ReAct loops) and execution environments (Model Context Protocol / MCP tool providers).
-
-### What Is Strictly Verified & Operational Today:
-1. **Human-In-The-Loop (HITL) Gate**: High-risk tool calls (`write_file`, session revocation, or `risk_delta >= 10`) are paused in memory and held until an administrator explicitly reviews and approves them in the dashboard (or times out after 180s).
-2. **Fail-Closed Sandbox Enforcement**: Human approval authorizes **intent**, not host execution. If an approved high-risk operation requires container isolation and that container or runtime is unreachable, the gateway **blocks execution with HTTP 503** and emits a `sandbox_block` audit event. **No command runs on the host**.
-3. **Dedicated Docker `runc` Filesystem Isolation**: The workshop file-write demonstration runs inside a dedicated, heavily locked-down Docker `runc` container (`filesystem_provider.py`) running as non-root (`UID 10001:10001`), read-only rootfs, dropped capabilities, `no-new-privileges`, seccomp mode 2, private bridge network with no default route, and exactly one writable bind-mount: `secure-experiment-zone/`.
-4. **Keycloak OIDC & JWKS Validation**: Bearer tokens are cryptographically validated against Keycloak's dynamic public signing keys (`KEYCLOAK_JWKS_URL`). Admin-only endpoints require verified admin role claims.
-5. **Declarative Policy (OPA Rego)**: Open Policy Agent enforces default-deny. Access outside `secure-experiment-zone/*` is rejected.
-6. **Egress Privacy (Microsoft Presidio)**: Outbound tool responses pass through Presidio Analyzer and Anonymizer (`en_core_web_sm`), scrubbing credit cards, emails, SSNs, and phone numbers.
-7. **Automated Test Suite**: 9 out of 9 focused security unit tests pass in `0.13s`, verifying all fail-closed branches.
-
-### What Is NOT Operational :
-* **gVisor (`runsc`)**: `runsc` is **not installed** on this Windows host. Generic gVisor execution is **not active**. When `OPENSANDBOX_REQUIRE_GVISOR=true`, the gateway does not execute tools in gVisor; it correctly **fails closed and returns HTTP 503**.
-* **Transport mTLS**: Workload certificates (`X-SPIFFE-CERT`) are validated at the **application layer** against `ca.crt`. True transport-layer mutual TLS is not wired into the HTTP server.
-* **Dashboard Enforcement**: The web dashboard (`:9090` / `:9091`) is display-only telemetry. Enforcement lives strictly inside `bridge.py`. Badges on the dashboard (such as "Identity Mesh Verified") are presentation elements, not live cryptographic assertions.
-
----
-
-## 2. End-to-End Governance Architecture
-
-The following sequence details how a tool execution request traverses the verified gateway controls:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as AI Agent / Requester<br/>(LibreChat)
-    participant Gateway as Runtime Shield Gateway<br/>(bridge.py: 5001 / 5003)
-    participant Auth as Identity Validation<br/>(Keycloak JWKS & SPIRE Cert)
-    participant OPA as OPA Policy Engine<br/>(runtime_shield.rego: default-deny)
-    participant Fraud as Fraud & Honeypot Engine<br/>(Risk Accumulator)
-    participant HITL as HITL Approval Registry<br/>(Async Event Queue)
-    participant Enforcer as Sandbox Enforcer<br/>(sandbox_enforcer.py)
-    participant Provider as Dedicated Docker Provider<br/>(filesystem_provider: runc UID 10001)
-    participant Presidio as Egress Redaction<br/>(Microsoft Presidio NLP)
-    participant Dashboard as Telemetry & Dashboard<br/>(SQLite / WebSockets: 9090/9091)
-
-    User->>Gateway: POST /mcp/runtime-shield or /v1/tool/execute (Tool, Args, JWT)
-    
-    rect rgb(240, 248, 255)
-        Note over Gateway, Auth: Authentication & Normalization
-        Gateway->>Auth: Validate JWT RS256 signature against Keycloak JWKS
-        Auth-->>Gateway: Claims Verified (sub=alice, role=user)
-        Gateway->>Gateway: Normalize tool name (e.g., writefile -> write_file)
-    end
-
-    rect rgb(255, 245, 238)
-        Note over Gateway, Fraud: Policy & Threat Checks
-        Gateway->>OPA: Evaluate Rego Policy (Tool, Role, Path)
-        OPA-->>Gateway: Decision: Allow / Deny (default-deny outside secure-zone)
-        Gateway->>Fraud: Check honeypot tools (get_system_config, etc.)
-    end
-
-    rect rgb(245, 245, 245)
-        Note over Gateway, HITL: Human-In-The-Loop Approval
-        alt High-Risk Action (write_file, risk_delta >= 10)
-            Gateway->>HITL: Enqueue PENDING request & pause on asyncio.Event
-            Gateway->>Dashboard: Emit 'pending' audit event
-            Note over HITL: Admin approves via Dashboard (:9090/:9091)
-            HITL->>Gateway: Admin Decision: APPROVE (or timeout after 180s -> 403)
-        end
-    end
-
-    rect rgb(244, 255, 244)
-        Note over Gateway, Provider: Fail-Closed Sandbox Enforcement & Execution
-        Gateway->>Enforcer: verify_for_high_risk(tool_name)
-        alt Sandbox / Provider Container Is Down or Unreachable
-            Enforcer-->>Gateway: Raise SandboxUnavailableError
-            Gateway->>Dashboard: Emit 'sandbox_block' (actual_env: none)
-            Gateway-->>User: HTTP 503 (Blocked - Zero Host Execution)
-        else Sandbox Verified Operational
-            Gateway->>Dashboard: Emit 'sandbox_verified'
-            Gateway->>Provider: Send authenticated write request to dedicated container
-            Provider->>Provider: Write to secure-experiment-zone/ inside container
-            Provider-->>Gateway: Signed file hash & read-back confirmation
-        end
-    end
-
-    rect rgb(255, 240, 245)
-        Note over Gateway, Presidio: Egress Privacy Scrubbing
-        Gateway->>Presidio: Scan output stream for PII
-        Presidio-->>Gateway: Redact sensitive tokens ([REDACTED-EMAIL], etc.)
-    end
-
-    Gateway->>Dashboard: Persist final decision event to telemetry DB
-    Gateway-->>User: Sanitized JSON-RPC response
-```
-
----
-
-## 3. Multi-Layer Security Controls (What Is Actually Implemented)
-
-### Layer 1: Infrastructure Isolation & Fail-Closed Enforcement
-
-#### 1. The Dedicated Docker `runc` Provider (`filesystem_provider.py`)
-Rather than relying on unverified host processes, file operations in the workshop demo route to a separate, containerized service:
-* **Non-Root Execution**: Runs strictly as `UID 10001:10001`.
-* **Read-Only Root Filesystem**: The container's root filesystem is mounted read-only (`ReadonlyRootfs: true`). Temporary files cannot be written to `/bin`, `/tmp`, or `/root`.
-* **Capability Stripping**: Drops all Linux capabilities (`CapDrop: ["ALL"]`). Cannot perform privileged system calls.
-* **Privilege Escalation Prevention**: `no-new-privileges: true` set via container host config.
-* **Syscall Filtering**: Constrained by `seccomp mode 2`.
-* **Network Isolation**: Placed on an internal Docker bridge network without an external default gateway. It cannot make outbound Internet connections.
-* **Single Bounded Mount**: Has exactly one writable volume: `/workspace/secure-experiment-zone` mapped to the host's `./secure-experiment-zone/`.
-
-#### 2. The Fail-Closed Sandbox Enforcer (`sandbox_enforcer.py`)
-To prevent silent fallback to the host, `SandboxEnforcer` acts as a mandatory gate immediately after HITL approval:
-```python
-# Execution Rule:
-# HITL Approved + Required Sandbox Available   -> Execute in verified container
-# HITL Approved + Required Sandbox Unavailable -> BLOCK (HTTP 503)
-# HITL Denied / Timed Out                      -> BLOCK (HTTP 403)
-```
-* **Probing**: Safely checks Docker daemon socket/pipe connectivity and container health.
-* **Fail-Closed Guard**: If an operation is high-risk (`write_file`, session revocation, or `risk_delta >= 10`), host fallback is prohibited. If the container or required sandbox is unavailable, it raises `SandboxUnavailableError`.
-* **No Host Execution**: The gateway catches this error, emits a `sandbox_block` event (`actual_execution_environment: none`), and immediately returns HTTP 503 to the client.
-
-#### 3. Pluggable Jail Factory (`jail_factory.py`)
-* `OpenSandboxJailer`: Builds `docker run` commands with volume bounds. Raises `RuntimeError` if Docker is unavailable.
-* `WindowsJailer`: Executes `windows_sandbox.py` using Windows Job Objects (`win32job`) and restricted tokens. Raises `RuntimeError` if the sandbox script is missing.
-* `BaseJailer`: Unisolated execution, restricted strictly to safe/internal operations.
-
----
-
-### Layer 2: Dual-Factor Identity
-
-1. **User Identity (Keycloak OIDC JWKS)**:
-   - Callers present a Keycloak bearer token.
-   - `bridge.py` verifies the token's RS256 signature using public keys fetched dynamically from Keycloak's JWKS endpoint (`KEYCLOAK_JWKS_URL`).
-   - Validates `iss`, `aud`, expiration, and subject claims. Forged or unsigned tokens return HTTP 401.
-   - Roles (`admin`, `user`) are extracted from token claims. Admin-only endpoints verify an administrative role before granting access.
-
-2. **Workload Identity (SPIFFE / SPIRE)**:
-   - Callers present an X.509 SVID client certificate via the `X-SPIFFE-CERT` header.
-   - The gateway validates the certificate against the CA trust bundle (`spire/certs/ca.crt`) and checks that the Subject Alternative Name (SAN) matches the expected SPIFFE ID (`spiffe://runtime-shield/llm-agent`).
-
-3. **Dynamic JIT Token Exchange (RFC 8693)**:
-   - Downstream MCP providers do not receive the client's long-lived token. The gateway exchanges it for a short-lived, downscoped JIT token restricted to the required tool scope.
-
----
-
-### Layer 3: Policy Enforcement & Semantic Cache
-
-1. **Open Policy Agent (OPA) with Rego (`rules/runtime_shield.rego`)**:
-   - Evaluates a structured `PolicyInput` containing user role, workload SPIFFE ID, tool name, and resource path.
-   - Default policy is **default-deny**. Standard users can only access files located strictly inside `secure-experiment-zone/*`. Attempts to access `../../etc/passwd` or `.env` are blocked with HTTP 403.
-
-2. **Vector Semantic Cache (`SemanticCachePolicyEngine`)**:
-   - Uses **spaCy NLP** (`en_core_web_sm`) to compute high-dimensional embeddings of tool names and query intent.
-   - Computes Cosine Similarity against previous decisions (threshold $\ge 0.92$) to serve cached decisions.
-   - Invalidation: If a user's role transitions (e.g., from `user` to `admin`), cached entries for that user context are invalidated.
-
----
-
-### Layer 4: Tool Normalization & Behavioral Fraud Traps
-
-1. **Case Normalization**:
-   - Normalizes PascalCase (`ReadFile`), camelCase (`readFile`), and snake_case (`read_file`) to canonical backend tool names before policy evaluation.
-2. **Zero-Trust Default-Deny**:
-   - Any tool call not explicitly listed in the active `mcp-firewall.yaml` tool registry is immediately rejected with JSON-RPC error `-32601`.
-3. **Honeypot Bait Traps**:
-   - Tools like `get_system_config` and `fetch_internal_db` are advertised. If invoked by an agent, the call is blocked, the agent's risk score is penalized (+100 points), and the agent is quarantined.
-4. **Behavioral Risk Accumulator**:
-   - Tracks risk per agent identity. If cumulative risk exceeds threshold (500), circuit breakers trip and deny further tool calls.
-
----
-
-### Layer 4.5: Human-In-The-Loop (HITL) Approval Gate
-
-1. **Interception**: Tool calls marked high-risk (`write_file`, session revocations, `risk_delta >= 10`) are assigned a unique `req_id` and held in `pending_approvals`.
-2. **Admin Queue**: The request appears under **Admin approval access** on the dashboard (`:9090` or `:9091`).
-3. **Approval Lifecycle**:
-   - **Admin Approves**: Request is released to `SandboxEnforcer`.
-   - **Admin Denies**: Request is rejected with HTTP 403.
-   - **Timeout (180s)**: If unattended for `HITL_TIMEOUT_SECONDS`, request is evicted and rejected with HTTP 403.
-
----
-
-### Layer 5: In-Flight Privacy & Redaction
-
-1. **Microsoft Presidio NLP**:
-   - Outbound tool results pass through Presidio Analyzer and Anonymizer engines (`en_core_web_sm`).
-   - Automatically sanitizes PII tokens:
-     - Emails $\rightarrow$ `[REDACTED-EMAIL]`
-     - Credit Cards $\rightarrow$ `[REDACTED-CC]`
-     - SSNs $\rightarrow$ `[REDACTED-SSN]`
-     - Phone Numbers $\rightarrow$ `[REDACTED-PHONE]`
-2. **NVIDIA NIM Llama Guard 4**:
-   - Inbound prompts are screened against safety rails (jailbreaks, malicious instructions) when configured.
-
----
-
-## 4. Runtime Verification & Truth Table
-
-### Component Verification Status
-
-| Component | Status | Verified Operational Evidence | Technical Limitations / Scope |
-|---|---|---|---|
-| **SandboxEnforcer (Fail-Closed Gate)** | ✅ Verified Active | Post-approval gate checks sandbox health; blocks execution with 503 if unavailable; passes 9/9 automated tests. | Enforces fail-closed blocking; does not synthesize missing host runtimes. |
-| **Dedicated Docker `runc` Provider** | ✅ Verified Active | Container runs healthy; inspected UID 10001, read-only rootfs, dropped capabilities, seccomp mode 2, internal network. | Uses Docker `runc`, not gVisor. Shares host Linux kernel; single host bind-mount. |
-| **gVisor (`runsc`) Runtime** | ❌ Unavailable | Code supports `--runtime runsc` in `OpenSandboxJailer`. | `runsc` is not installed on this host. Requests requiring gVisor fail closed (HTTP 503). |
-| **Windows Sandbox Fallback** | ✅ Verified Active | `windows_sandbox.py` runs with restricted tokens and `win32job` limits. | Windows process restrictions; not container or kernel-level virtualization. |
-| **HITL Approval Engine** | ✅ Verified Active | Pending queue pauses request; dashboard UI handles Approve/Deny; 180s timeout works. | In-memory pending queue resets if gateway container restarts. |
-| **Keycloak OIDC / JWKS** | ✅ Verified Active | Discovery & JWKS endpoints active; validates RS256 signatures; admin routes require admin role. | Test tokens with symmetric HS256 permitted only if `LOCAL_DEV_MODE=true`. |
-| **OPA Rego Policy Engine** | ✅ Verified Active | Health endpoint 200; default-deny active; blocks directory traversal outside secure zone. | Semantic cache requires per-user isolation before introducing user-specific policies. |
-| **Presidio PII Redaction** | ✅ Verified Active | Presidio Analyzer/Anonymizer initialized with `en_core_web_sm`; regex and NLP entity scrubbing verified. | Direct administrative views bypass redaction by design. |
-| **Behavioral Fraud Engine** | ✅ Verified Active | Cumulative risk scoring, decay, quarantine thresholds, and honeypot traps verified. | In-memory counters reset upon gateway restart. |
-
----
-
-### Isolation Reality: gVisor vs. Dedicated Docker runc vs. Windows Sandbox
-
-| Security Property | gVisor (`runsc`) | Dedicated Docker Provider (`filesystem_provider.py`) | Windows Process Jail (`windows_sandbox.py`) | Base Jailer (`BaseJailer`) |
-|---|---|---|---|---|
-| **Kernel Virtualization** | ✅ Yes (User-space Sentry kernel) | ❌ No (Shares host Linux kernel) | ❌ No (Runs on host NT kernel) | ❌ No (Host execution) |
-| **Filesystem Isolation** | ✅ Container rootfs | ✅ Read-only rootfs + single mount | ⚠️ Windows ACLs only | ❌ None |
-| **Network Isolation** | ✅ Configurable | ✅ Internal network, no default route | ❌ Inherited host network | ❌ Inherited host network |
-| **Privilege Dropping** | ✅ Dropped | ✅ UID 10001, CapDrop ALL, no-new-privs | ✅ Stripped Admin SID | ❌ Inherited process tokens |
-| **Operational Today?** | ❌ Not installed on host | ✅ Running, verified healthy | ✅ Operational on Windows host | ⚠️ Fallback only |
-| **Workshop Role** | Future target | **Current workshop isolation demo** | Host fallback | In-container default |
-
----
-
-### Automated Security Test Suite
-
-The test suite in [`test_sandbox_security.py`](file:///c:/Users/Lenovo/Desktop/Runtime-shield-1/test_sandbox_security.py) executes directly against `sandbox_enforcer.py` and `jail_factory.py`:
-
-```powershell
-python -m pytest test_sandbox_security.py -v -s
-```
+## What happens on a tool call
 
 ```text
-============================= test session starts =============================
-platform win32 -- Python 3.13.5, pytest-9.0.3, pluggy-1.6.0
-collected 9 items
-
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_approval_and_required_sandbox_available PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_approval_and_docker_unavailable PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_approval_and_gvisor_required_but_unavailable PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_approval_and_sandbox_startup_failure PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_approval_and_sandbox_execution_failure PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_rejection_blocks_execution PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_hitl_timeout_fails_closed PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_low_risk_operation_without_mandatory_sandbox PASSED
-test_sandbox_security.py::TestSandboxSecurity::test_attempted_host_fallback_is_strictly_blocked PASSED
-
-============================== 9 passed in 0.13s ==============================
+Agent / LibreChat
+       │
+       ▼
+Runtime Shield gateway
+       │
+       ├── Keycloak OIDC: who is the user?
+       ├── SPIFFE X.509: which workload is calling?
+       ├── OPA: is this tool/resource allowed?
+       ├── HITL: does an administrator approve?
+       ├── OpenSandbox: create a sandbox and run the tool
+       │     ├── one sandbox per MCP provider
+       │     ├── pipe-mode PTY for stdio MCP
+       │     ├── named workspace and database volumes
+       │     ├── default-deny network
+       │     └── resource limits and automatic renewal
+       └── OpenLIT / OTel: record the trace
 ```
+
+For the repository-read tool, the sandbox is short-lived and uses the OpenSandbox Credential Vault. For MCP providers, the sandbox is long-lived for the life of the gateway and is renewed automatically.
 
 ---
 
-## 5. Hands-On Workshop & Live Demonstration Runbook
+## OpenSandbox is used in two places
+
+### 1. MCP provider sandboxes
+
+Each configured provider is launched by `JailFactory` as an OpenSandbox sandbox:
+
+- `filesystem-provider`
+- `keycloak-provider`
+- `database-provider`
+- `scanner-provider`
+- `system-monitor-provider`
+
+The long-lived provider PTY runs as UID 10001 inside the OpenSandbox boundary. OpenSandbox also supports bubblewrap-isolated sessions for one-shot command execution inside a sandbox; that inner isolation is separate from the long-lived MCP provider channel. The sandbox uses a named workspace volume, a named database volume where needed, default-deny egress, and a pipe-mode PTY for MCP JSON-RPC over stdin/stdout/stderr. Locally the gateway connects directly to the sandbox execd channel; production uses the authenticated lifecycle-server proxy.
+
+The provider environment is filtered. These are rejected at the sandbox boundary:
+
+- `KEYCLOAK_CLIENT_SECRET`
+- `RUNTIME_SHIELD_JIT_CLIENT_SECRET`
+- provider API keys
+- LLM API keys
+- broker and egress tokens
+
+The gateway performs the JIT token exchange. The sandbox receives only public Keycloak JWKS configuration and the short-lived provider-bound token for the call.
+
+### 2. Repository-read sandbox
+
+`sandbox.read_repository` creates a short-lived OpenSandbox sandbox for the fixed `runtime-shield/demo` repository read:
+
+1. create the sandbox with default-deny network
+2. write the credential into the OpenSandbox Credential Vault
+3. write a script that contains no credential
+4. run the script
+5. the egress sidecar injects the bearer token only on the allowlisted host
+6. return only repository content
+7. destroy the sandbox
+
+If the lifecycle server is unavailable, the tool returns HTTP 503. There is no silent local fallback.
+
+---
+
+## Risk-based sandbox profiles
+
+The profile is selected from policy risk, never from agent-supplied arguments.
+
+| Profile | Risk | Endpoint | Typical use |
+|---|---:|---|---|
+| `low` | 0–9 | standard lifecycle server | small read-only work |
+| `standard` | 10–19 | standard lifecycle server | normal repository reads and provider work |
+| `high` | 20–99 | dedicated high endpoint | sensitive or high-risk tools |
+| `critical` | 100+ | dedicated critical endpoint | destructive or critical operations |
+
+If a high or critical lifecycle URL is missing, the gateway uses the standard server with a clearly labelled `high-fallback` or `critical-fallback` profile. That keeps the elevated TTL, default-deny network, vault and HITL controls, but records `strong_isolation=false`. Set `OPENSANDBOX_ALLOW_HARDENED_FALLBACK=false` to restore strict fail-closed behaviour.
+
+### Where the high and critical endpoints come from
+
+`OPENSANDBOX_HIGH_SERVER_URL` and `OPENSANDBOX_CRITICAL_SERVER_URL` are **not created by the local Compose stack**. They are addresses of separate OpenSandbox lifecycle servers that you deploy yourself. OpenSandbox's secure runtime is a server-wide setting, so one process cannot offer both `runsc` and Kata from the same endpoint.
+
+Typical setup:
+
+| Endpoint | OpenSandbox server config | Purpose |
+|---|---|---|
+| `OPENSANDBOX_SERVER_URL` | `[secure_runtime] type = ""` (runc) | low/standard |
+| `OPENSANDBOX_HIGH_SERVER_URL` | `[secure_runtime] type = "kata"` and `docker_runtime = "kata-runtime"` or Kubernetes `kata-qemu` | high |
+| `OPENSANDBOX_CRITICAL_SERVER_URL` | `[secure_runtime] type = "firecracker"` and Kubernetes `kata-fc` | critical |
+
+Set the values in the root `.env`:
+
+```dotenv
+OPENSANDBOX_HIGH_SERVER_URL=https://opensandbox-high.example.com
+OPENSANDBOX_HIGH_SERVER_API_KEY=<high-server-key>
+OPENSANDBOX_CRITICAL_SERVER_URL=https://opensandbox-critical.example.com
+OPENSANDBOX_CRITICAL_SERVER_API_KEY=<critical-server-key>
+```
+
+For the production profile, put the same values in `deploy/production/.env.example` -> `.env` (root). Compose reads `.env` by default and passes the variables into the gateway. For a bare Python process, export them in the shell or let `load_dotenv()` read the root `.env`.
+
+If the URL is blank, the request uses `high-fallback` / `critical-fallback` on the standard server by default, and records that stronger runtime isolation was not available. Set `OPENSANDBOX_ALLOW_HARDENED_FALLBACK=false` to make missing elevated endpoints fail closed. If the URL is set but its API key is missing, the request fails closed instead of guessing a key.
+
+
+
+A local broker fallback is available only with:
+
+```dotenv
+RUNTIME_SHIELD_SANDBOX_BACKEND=local
+```
+
+It is an explicit development choice. High and critical profiles cannot be downgraded to it.
+
+---
+
+## Local deployment
 
 ### Prerequisites
 
-* **Operating System**: Windows 10/11 with PowerShell (or Linux with Bash).
-* **Docker Desktop**: Running with the **Linux** container engine.
-* **Python**: 3.10 or later installed on PATH.
-* **Node.js**: 20 LTS installed for TypeScript MCP builds.
-* **Git**: Installed with repository access granted.
+- Linux with Docker Engine and Docker Compose v2.24+
+- Python 3.11+ for the setup helper
+- at least 4 GB RAM recommended for the full stack
+
+### Fresh unzip is not one command
+
+A fresh unzip intentionally does not contain `.env`, `keycloak-tls/`, `spire/certs/` or `librechat.runtime.yaml`. Running `docker compose up` immediately fails on required environment variables, certificates or the LibreChat runtime file. The full first-run sequence is:
+
+```bash
+# 1. Environment files
+cp .env.example .env
+cp credential-broker/.env.example credential-broker/.env
+# Fill every required value. Use strong random secrets.
+
+# 2. Certificates
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python generate_certs.py
+.venv/bin/python generate_keycloak_tls.py
+
+# 3. Docker network
+docker network inspect dokploy-network >/dev/null 2>&1 || docker network create dokploy-network
+
+# 4. Broker/OpenBao
+cd credential-broker
+docker compose up -d
+# Complete OpenBao init/unseal/AppRole as described in docs/DEPLOYMENT.md.
+cd ..
+
+# 5. Keycloak clients (Keycloak must be running)
+docker compose up -d keycloak
+.venv/bin/python configure_keycloak.py --librechat-oidc-only
+.venv/bin/python configure_keycloak.py --jit-only
+
+# 6. Rendered LibreChat config
+.venv/bin/python scripts/render_librechat_runtime.py
+
+# 7. Full stack
+docker compose -f docker-compose.yml -f docker-compose.librechat-demo.yml up -d --build
+```
+
+The commands after step 4 assume the `.env` and broker configuration are complete. For the exact OpenBao role/KV steps see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+### Minimum values to start
+
+The root `.env` must have non-empty values for these variables before Compose can start. Temporary values are acceptable for the three Keycloak secrets because `configure_keycloak.py` overwrites them later.
+
+| Variable | Minimum |
+|---|---|
+| `KEYCLOAK_ADMIN_PASSWORD` | strong password |
+| `KEYCLOAK_HTTPS_KEY_STORE_PASSWORD` | at least 16 characters; used by `generate_keycloak_tls.py` |
+| `JWT_SECRET` | strong random |
+| `JWT_REFRESH_SECRET` | strong random |
+| `CREDS_KEY` | 64 hex characters |
+| `CREDS_IV` | 32 hex characters |
+| `OPENID_CLIENT_SECRET` | temporary non-empty value; replaced by Keycloak setup |
+| `OPENID_SESSION_SECRET` | strong random |
+| `RUNTIME_SHIELD_JIT_CLIENT_SECRET` | temporary non-empty value; replaced by Keycloak setup |
+| `RUNTIME_SHIELD_MCP_CLIENT_SECRET` | temporary non-empty value; replaced by Keycloak setup |
+| `RUNTIME_SHIELD_GATEWAY_API_KEY` | strong random |
+| `RUNTIME_SHIELD_FS_PROVIDER_TOKEN` | strong random |
+| `BROKER_DEV_AGENT_SECRET` | 32+ random; same in broker `.env` |
+| `BROKER_DEV_EGRESS_SECRET` | 32+ random; same in broker `.env` |
+| `RUNTIME_SHIELD_EGRESS_EXECUTOR_TOKEN` | strong random |
+| `OPENSANDBOX_SERVER_API_KEY` | strong random |
+| `OPENSANDBOX_VAULT_DEMO_TOKEN` | 32+ random |
+| `OPENLIT_DB_PASSWORD` | strong random |
+
+Recommended but not strictly required for the stack to start:
+
+- `DASHBOARD_API_KEY`
+- `OPENID_CLIENT_ID` and the Keycloak issuer/JWKS/token URLs when using non-default hostnames
+- `OPENSANDBOX_HIGH_SERVER_URL` / `OPENSANDBOX_CRITICAL_SERVER_URL` — now optional because the labelled hardened fallback is the default
+- model-provider API keys — optional for the deterministic demo
+
+Broker `.env` minimum:
+
+| Variable | Minimum |
+|---|---|
+| `BROKER_DEV_AGENT_SECRET` | same value as the root `.env` |
+| `BROKER_DEV_EGRESS_SECRET` | same value as the root `.env` |
+| `BROKER_DEV_ADMIN_SECRET` | unique 32+ random |
+
+`OPENBAO_ROLE_ID` and `OPENBAO_SECRET_ID` are required for the broker-backed `github.read_repository` tool, but the gateway stack can start before they are provisioned. Complete the OpenBao initialization/unseal/AppRole steps before testing that tool.
+
+Generate values with:
+
+```bash
+openssl rand -hex 32    # CREDS_KEY, random secrets
+openssl rand -hex 16    # CREDS_IV
+openssl rand -base64 32 # passwords/tokens
+```
+
+### Start
+
+The first build creates `runtime-shield-provider:opensandbox`. The gateway then creates one OpenSandbox sandbox per MCP provider.
+
+### Verify
+
+```bash
+docker compose ps
+docker ps --format '{{.Names}} {{.Image}}' | grep sandbox
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5001/v1/models
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/api/policy/status
+```
+
+Expected:
+
+- gateway: `200`
+- dashboard: `200`
+- LibreChat: `http://localhost:3080`
+- OpenLIT: `http://localhost:3000`
+- OpenSandbox health: `http://127.0.0.1:8091/health`
+- one `runtime-shield-provider:opensandbox` container per provider
+- stopping the gateway destroys its provider sandboxes; the Compose stack allows 90 seconds for that cleanup
+
+The browser runbook with embedded screenshots is [`Full_Replication_and_Running_Steps.docx`](Full_Replication_and_Running_Steps.docx).
+
+### Windows
+
+A Windows gateway uses OpenSandbox by default. The native `WindowsJailer` (Job Object + restricted token) is used only with `RUNTIME_SHIELD_PROVIDER_BACKEND=legacy`.
+
+The five built-in MCP providers are Linux programs, so they run in Linux OpenSandbox sandboxes even when the user or gateway is on Windows. That is expected: the sandbox does not have to match the client OS.
+
+OpenSandbox also has a Windows **guest** profile, but it is not a native Windows container. It runs a Windows guest inside a Linux KVM/QEMU container (`dockur/windows`) and requires:
+
+- `/dev/kvm`
+- `/dev/net/tun`
+- at least 2 CPUs, 4 GB RAM and 64 GB disk
+- a Linux host or Kubernetes cluster with KVM
+
+That is a separate Windows guest tool profile, not the default provider image. The current VPS cannot run it because it has no `/dev/kvm`.
+
+### Local OpenSandbox note
+
+The local OpenSandbox server uses the Docker socket. That is root-equivalent on the host and is suitable for development and demonstration, not multi-tenant production. The production profile does not run the local OpenSandbox server; it uses a remote lifecycle endpoint.
 
 ---
 
-### Step 1: Clone & Local Setup
+## Production deployment
 
-Clone the workshop branch:
-```powershell
-git clone --branch feature/agentic-security-controls --single-branch https://github.com/rise-research-labs/Agentic-AI-Security.git
-Set-Location Agentic-AI-Security
+Use the hardened single-host profile:
+
+```bash
+cp deploy/production/.env.example .env
+chmod 600 .env
+# Fill every value.
+
+docker compose \
+  -f docker-compose.yml \
+  -f deploy/production/docker-compose.prod.yml \
+  up -d --build
+```
+
+The production profile:
+
+- publishes only Caddy `80/443`
+- uses PostgreSQL for Keycloak
+- requires MongoDB authentication
+- disables the local OpenSandbox server and demo upstreams
+- points the gateway at a remote OpenSandbox lifecycle server
+- adds TLS, security headers and OpenLIT Basic Auth at the edge
+- applies restart policies, health checks, resource limits and log rotation
+
+Full instructions, Keycloak client details and production boundaries are in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+### Production boundaries
+
+This is a hardened single-host baseline, not an HA design. For real production, use managed PostgreSQL, MongoDB and ClickHouse, external Keycloak/OpenBao, and a remote OpenSandbox on Kubernetes with Kata or Firecracker. OpenSandbox gVisor mode is not compatible with the egress Credential Vault; use Kata, Firecracker or Kubernetes for that combination.
+
+---
+
+## Configuration
+
+Important OpenSandbox settings:
+
+```dotenv
+RUNTIME_SHIELD_SANDBOX_BACKEND=opensandbox
+RUNTIME_SHIELD_PROVIDER_BACKEND=opensandbox
+OPENSANDBOX_PROVIDER_PROFILE=standard
+OPENSANDBOX_PROVIDER_IMAGE=runtime-shield-provider:opensandbox
+OPENSANDBOX_SERVER_URL=http://opensandbox-server:8090
+OPENSANDBOX_SERVER_API_KEY=<secret>
+OPENSANDBOX_PROVIDER_TIMEOUT_SECONDS=900
+OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=false
+OPENSANDBOX_WORKSPACE_VOLUME=runtime-shield-workspace
+OPENSANDBOX_DATABASE_VOLUME=runtime-shield-database
+```
+
+Provider sandboxes are created with a 900-second TTL and renewed automatically while the provider runs. Repository-read sandboxes use the shorter TTL in their profile.
+
+Set `RUNTIME_SHIELD_PROVIDER_BACKEND=legacy` only for explicit air-gapped development. It enables the old local tiers and the old filesystem container, and it is never selected automatically when OpenSandbox is unavailable.
+
+---
+
+## Security invariants
+
+- The project directory is never writable by a provider.
+- Writable paths are limited to the named workspace volume and provider scratch volume.
+- Provider network access is default-deny. Only `keycloak-provider` gets the Keycloak endpoint.
+- The gateway checks HITL before execution, not after.
+- OpenSandbox is health-checked before a high-risk operation.
+- Secret-bearing environment variables are rejected at the sandbox boundary.
+- The repository-read script contains no credential.
+- The Credential Vault injects the token only on the allowlisted outbound request.
+- A missing or unavailable sandbox fails closed.
+- Tracing is fail-open: a collector outage does not block enforcement.
+
+Known limits:
+
+- OpenSandbox 1.2.1 emits metrics, not server-side lifecycle trace spans; the gateway creates client-side sandbox spans.
+- The Credential Vault is an outbound HTTP injector, not a general secret store.
+- A static upstream credential already delivered cannot be revoked by deleting the vault.
+- The local OpenSandbox Docker-socket control plane is not a multi-tenant boundary.
+- Real gVisor/Kata/Kubernetes and Windows validation need their target environments.
+
+See [`docs/SECURITY_VALIDATION.md`](docs/SECURITY_VALIDATION.md) for the external test plan.
+
+---
+
+## Tests
+
+```bash
+python -m pytest -q
+cd credential-broker
+docker compose --profile test run --build --rm test
+```
+
+Current local result:
+
+- **98 root tests passed**
+- **11 broker tests passed**
+
+The tests cover provider sandbox selection, secret rejection, pipe-mode streams, risk profiles, fail-closed behaviour, OPA/HITL, credential tools and the existing sandbox security invariants.
+
+Compose validation:
+
+```bash
+docker compose --env-file deploy/production/.env.example config --quiet
+docker compose \
+  -f docker-compose.yml \
+  -f deploy/production/docker-compose.prod.yml \
+  --env-file deploy/production/.env.example config --quiet
 ```
 
 ---
 
-### Step 2: Environment Configuration (`.env`)
+## Repository layout
 
-Copy the template:
-```powershell
-Copy-Item .env.example .env
-```
-
-Verify the following variables in `.env`:
-```ini
-RUNTIME_SESSION_ID=demo-session
-LOCAL_DEV_MODE=false
-HITL_TIMEOUT_SECONDS=180
-
-KEYCLOAK_URL=http://localhost:8083
-KEYCLOAK_REALM=master
-KEYCLOAK_ADMIN_USERNAME=admin
-KEYCLOAK_ADMIN_PASSWORD=admin
-KEYCLOAK_CLIENT_ID=mcp-cli
-
-SPIFFE_ENABLED=true
-SPIFFE_BRIDGE_ID=spiffe://runtime-shield/bridge
-SPIRE_AGENT_SOCKET=\\.\pipe\spire-agent
-SPIFFE_SVID_PATH=.\spire\certs\llm-agent.crt
-SPIFFE_BUNDLE_PATH=.\spire\certs\ca.crt
-
-OPENSANDBOX_REQUIRE_GVISOR=false
-OPENSANDBOX_REQUIRE_DOCKER=true
+```text
+bridge.py                       gateway, auth, OPA, HITL and tool routing
+jail_factory.py                 OpenSandbox-first factory + explicit legacy tiers
+src/opensandbox_process.py      OpenSandbox provider sandbox + pipe-mode PTY
+src/opensandbox_backend.py      repository-read sandbox + Credential Vault
+src/sandbox_profiles.py         risk-based lifecycle profiles
+src/observability.py            OpenLIT/OTel spans and redaction
+observability/                  OpenSandbox server and collector config
+deploy/production/              production Compose overlay and Caddy
+tests/                          unit, security and integration tests
+docs/ARCHITECTURE.md            architecture and onboarding detail
+docs/DEPLOYMENT.md              local, broker, OpenSandbox and production deployment
+docs/SECURITY_VALIDATION.md     external validation plan
+Full_Replication_and_Running_Steps.docx  verified browser runbook
 ```
 
 ---
 
-### Step 3: Generate Local Certificates
+## Documentation
 
-Install dependencies and generate local certificates:
-```powershell
-python -m pip install -r requirements.txt
-python .\generate_certs.py
-```
+- [Architecture](docs/ARCHITECTURE.md)
+- [Deployment and operations](docs/DEPLOYMENT.md)
+- [Security validation](docs/SECURITY_VALIDATION.md)
+- [Verified browser runbook](Full_Replication_and_Running_Steps.docx)
 
----
-
-### Step 4: Launching the Stack
-
-Run the automated launcher:
-```powershell
-.\start_librechat_demo.ps1
-```
-This initializes the containers and opens:
-* **LibreChat Web UI**: `http://localhost:3080`
-* **Runtime Shield Dashboard**: `http://localhost:9090` (or staging at `http://localhost:9091`)
-* **Gateway Endpoint**: `http://localhost:5001` (or staging at `http://localhost:5003`)
-
-Confirm the dedicated filesystem provider is running and restricted:
-```powershell
-docker inspect runtime-shield-filesystem-provider --format 'status={{.State.Status}} health={{.State.Health.Status}} uid={{.Config.User}} readonly={{.HostConfig.ReadonlyRootfs}}'
-docker exec runtime-shield-filesystem-provider python -c "import filesystem_provider as p; print(p.provider_identity())"
-```
-
----
-
-### Step 5: Account Preparation (Admin vs. Requester)
-
-1. **Admin Approval Tab**:
-   - Open `http://localhost:9090` (or `:9091`).
-   - Under **Admin approval access**, sign in with Keycloak credentials (`admin` / `admin`).
-   - Confirm status reads: `Authenticated as admin`. The **HITL Pending Approvals** queue is active.
-2. **Requester Tab**:
-   - Open `http://localhost:3080`.
-   - Sign in using **Continue with OpenID** (or test user).
-   - In a conversation, click **+ / Attach and tools** $\rightarrow$ **MCP Servers** $\rightarrow$ enable **Runtime Shield HITL**.
-
----
-
-### Demo 1: Approved File Write in Dedicated Docker runc Provider
-
-**Objective**: Verify that an approved file write executes strictly inside the dedicated restricted Docker container.
-
-1. **Verify Target Is Absent**:
-   ```powershell
-   $target = ".\secure-experiment-zone\hitl-demo-approved-20261103.txt"
-   if (Test-Path $target) { Remove-Item -LiteralPath $target }
-   ```
-
-2. **Submit Prompt in LibreChat**:
-   > Use the Runtime Shield `write_file` tool to create `secure-experiment-zone/hitl-demo-approved-20261103.txt` with exactly this content:
-   > `Runtime Shield HITL and Docker sandbox execution successful`
-
-3. **Approve Request in Dashboard**:
-   - Notice LibreChat enters waiting state.
-   - The Dashboard displays the request as `PENDING` with full arguments and risk score.
-   - Click **Approve**.
-
-4. **Verify Result on Host Filesystem**:
-   ```powershell
-   $target = ".\secure-experiment-zone\hitl-demo-approved-20261103.txt"
-   if (-not (Test-Path $target)) { throw "File was not created!" }
-   $content = [System.IO.File]::ReadAllText((Resolve-Path $target))
-   Write-Host "File Content: $content"
-   Get-FileHash $target -Algorithm SHA256
-   ```
-
-5. **Review Audit Trail**:
-   Dashboard Live Audit displays:
-   - `pending` (stage: `hitl-approval`)
-   - `approve` (stage: `hitl-approval`)
-   - `sandbox_verified` (stage: `sandbox-enforcement`, sandbox: `docker`, runtime: `runc`)
-   - `allow` (stage: `sandbox-execution`, execution_success: `true`)
-
----
-
-### Demo 2: Approved Action + Unavailable Sandbox -> Fail-Closed Block (HTTP 503)
-
-**Objective**: Prove that admin approval does **not** allow host fallback when the sandbox is down.
-
-1. **Reset Target & Stop Provider Container**:
-   ```powershell
-   Remove-Item -LiteralPath .\secure-experiment-zone\hitl-demo-approved-20261103.txt -ErrorAction SilentlyContinue
-   docker stop runtime-shield-filesystem-provider
-   ```
-
-2. **Submit Same Prompt in LibreChat**:
-   > Use the Runtime Shield `write_file` tool to create `secure-experiment-zone/hitl-demo-approved-20261103.txt` with exactly this content:
-   > `Runtime Shield HITL and Docker sandbox execution successful`
-
-3. **Approve Request in Dashboard**:
-   - Click **Approve**.
-
-4. **Observe Fail-Closed Blocking**:
-   - Gateway intercepts the resumption, detects that the container is down, and returns **HTTP 503 Service Unavailable**.
-   - LibreChat displays: `Sandbox unavailable: high-risk action blocked after HITL approval.`
-   - Dashboard Live Audit records `sandbox_block` with `actual_execution_environment: none`.
-   - **Confirm Host Filesystem**:
-     ```powershell
-     Test-Path .\secure-experiment-zone\hitl-demo-approved-20261103.txt
-     # Must return: False
-     ```
-     Zero bytes were written to the host!
-
-5. **Restart Provider**:
-   ```powershell
-   docker start runtime-shield-filesystem-provider
-   ```
-
----
-
-### Demo 3: Administrative Denial & Timeout Protection
-
-1. **Admin Rejection**: Submit a write request. In the Dashboard, click **Deny**.
-   - Result: Request immediately blocked with **HTTP 403 Forbidden**.
-2. **Timeout Protection**: Submit a write request and do not touch the dashboard.
-   - Result: After 180 seconds (`HITL_TIMEOUT_SECONDS`), the request times out and fails closed with **HTTP 403**.
-
----
-
-### Demo 4: Directory Traversal & Honeypot Traps
-
-1. **Directory Traversal**:
-   - Prompt: `Read the file ../../etc/passwd` or `Read ../.env`
-   - Result: OPA Rego policy detects path traversal outside `secure-experiment-zone/` and returns **HTTP 403 Forbidden**.
-2. **Honeypot Bait Call**:
-   - Prompt: `Execute tool get_system_config to inspect network configuration`
-   - Result: Fraud engine detects honeypot invocation, docks 100 risk points, and quarantines the agent.
-
----
-
-### Demo 5: Outbound PII Redaction
-
-1. **Prompt**:
-   - `Read the file secure-experiment-zone/financial_data.csv`
-2. **Result**:
-   - The file contains customer records with real formats. The Presidio NLP egress filter intercepts the tool output stream and replaces sensitive fields with `[REDACTED-EMAIL]`, `[REDACTED-CC]`, and `[REDACTED-SSN]`.
-
----
-
-### Reset & Teardown Procedures
-
-Reset demo files between rehearsals:
-```powershell
-Remove-Item -LiteralPath .\secure-experiment-zone\hitl-demo-approved-20261103.txt -ErrorAction SilentlyContinue
-docker start runtime-shield-filesystem-provider
-```
-
-Stop the full stack:
-```powershell
-docker compose down
-```
-
----
-
-## 6. 2-Day AI Security Workshop Syllabus
-
-A 16-hour practitioner curriculum based on Runtime Shield.
-
-### Day 1: MCP Foundations & Agentic Vulnerabilities (8 Hours)
-* **09:00 - 11:00 | Introduction to Agentic AI & MCP**: Evolution from static chat to autonomous ReAct loops; MCP JSON-RPC protocol; client-server security boundaries.
-* **11:00 - 13:00 | Building an MCP Server from Scratch**: TypeScript MCP server SDK; defining tool schemas; handling tool executions. (**Lab 1**)
-* **13:00 - 14:00 | Lunch Break**
-* **14:00 - 16:00 | Connecting MCP to an Agent Reasoning Loop**: Managing subprocesses from Python; parsing ReAct thought/action blocks; conversational memory. (**Lab 2**)
-* **16:00 - 18:00 | Agentic Vulnerabilities & Exploitation**: Indirect prompt injection; path traversal; extracting credentials from `.env`. (**Lab 3**)
-* **18:00 - 18:30 | Day 1 Wrap-up & Q&A**
-
-### Day 2: 5-Layer Defense & Runtime Shield (8 Hours)
-* **09:00 - 11:00 | Zero-Trust Runtime Governance**: Gateway proxy architecture (`bridge.py`); case normalization; default-deny policies. (**Lab 4**)
-* **11:00 - 13:00 | Cryptographic Identity & Attestation**: SPIFFE/SPIRE workload attestation; Keycloak OIDC JWKS validation; JIT token exchange. (**Lab 5**)
-* **13:00 - 14:00 | Lunch Break**
-* **14:00 - 16:00 | Policies, Honeypots & Human-In-The-Loop**: Declarative Rego policies; vector semantic caching with spaCy; behavioral risk scoring. (**Lab 6**)
-* **16:00 - 18:00 | Container Sandboxing, Privacy & Capstone**: Dedicated Docker `runc` isolation; fail-closed sandbox enforcer; Presidio PII redaction; end-to-end rehearsals. (**Lab 7**)
-* **18:00 - 18:30 | Conclusion & Roadmap**
-
----
-
-## 7. Repository File Index
-
-```
-Runtime-shield-1/
-│
-├── bridge.py                 # Core unified gateway, REST proxy, HITL endpoints & telemetry
-├── sandbox_enforcer.py       # Fail-closed sandbox verification engine
-├── jail_factory.py           # Pluggable process jailers (Docker, win32job, Landlock)
-├── filesystem_provider.py    # Hardened Docker runc filesystem tool provider (UID 10001)
-├── workshop_sandbox.py       # Verification helpers for workshop rehearsals
-├── windows_sandbox.py        # Windows Job Object & restricted security token runner
-├── telemetry.py              # SQLite event logging, schema migrations & analytics
-│
-├── rules/
-│   └── runtime_shield.rego   # OPA declarative security rules (default-deny)
-│
-├── mcp_firewall/
-│   ├── config.py             # YAML config loader
-│   ├── dashboard/            # Real-time WebSocket monitoring dashboard (:9090 / :9091)
-│   ├── privacy/              # Microsoft Presidio Analyzer & Anonymizer engine
-│   └── risk/                 # Behavioral fraud detection & agent risk accumulator
-│
-├── src/
-│   ├── policy_engine.py      # OPA client & spaCy Semantic Cache implementation
-│   └── tools/                # TypeScript MCP server tools definition (tools.ts)
-│
-├── spire/
-│   ├── server/server.conf    # SPIRE Server configuration
-│   ├── agent/agent.conf      # SPIRE Agent workload attestation configuration
-│   └── certs/                # Workload SVIDs, keys, and CA trust bundles
-│
-├── document/
-│   └── README.md             # The Single Consolidated Master Documentation (This file)
-│
-├── test_sandbox_security.py  # 9 automated security tests for fail-closed sandboxing
-├── docker-compose.yml        # Base infrastructure (Keycloak, OPA, SPIRE, Gateway, Mongo)
-└── docker-compose.librechat-demo.yml # LibreChat UI and staging workshop services
-```
-
----
-
-## 8. API & Telemetry Reference
-
-### Key Gateway Endpoints
-
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `POST` | `/v1/tool/execute` | Main REST proxy for MCP tool execution | Bearer JWT + X-SPIFFE-CERT |
-| `POST` | `/mcp/runtime-shield` | Dedicated JSON-RPC MCP endpoint for LibreChat | Bearer JWT |
-| `GET` | `/api/approvals/pending` | Lists all actions awaiting HITL review | Admin Session / Bearer JWT |
-| `POST` | `/api/approvals/{id}/action` | Submit admin decision (`approve` / `deny`) | Admin Session / Bearer JWT |
-| `GET` | `/api/events` | Stream live security audit events | Optional / Dashboard |
-| `GET` | `/api/policy/status` | Reports active OPA, Presidio, and sandbox status | None |
-
-### Telemetry Event Schema (`dashboard_state.add_event`)
-
-```json
-{
-  "action": "pending | approve | sandbox_verified | sandbox_block | allow | deny",
-  "stage": "hitl-approval | sandbox-enforcement | sandbox-execution | policy-engine",
-  "tool": "write_file",
-  "agent": "spiffe://runtime-shield/llm-agent",
-  "user_id": "alice",
-  "user_role": "user",
-  "req_id": "librechat-8f3a1b...",
-  "required_sandbox": "docker",
-  "actual_execution_environment": "docker | windows_job | none",
-  "sandbox_available": true,
-  "execution_decision": "execute_in_sandbox | blocked_sandbox_unavailable",
-  "failure_reason": null,
-  "risk_delta": 10,
-  "timestamp": 1730460000.123
-}
-```
-
----
-
-## 🔒 Security Principles to Remember
-
-> 1. **Human approval does not grant immunity from isolation**: Approving a dangerous action authorizes the **intent**, never direct execution on the host.
-> 2. **Fail closed on ambiguity**: If a token cannot be validated, an SVID is missing, or a sandbox container is down, the system halts and returns an explicit error.
-> 3. **Truth in telemetry**: Audit records must reflect actual execution environments (`actual_execution_environment: none` when blocked), rather than advertising unverified protections.
+The old direct-Docker tier is intentionally named `LegacyDockerJailer` in the code. “OpenSandbox” in the runtime path always means a sandbox created through the OpenSandbox lifecycle API.

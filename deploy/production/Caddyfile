@@ -1,0 +1,46 @@
+{
+	email {$ACME_EMAIL}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}
+
+chat.{$RUNTIME_SHIELD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy chatbot:3080
+}
+
+shield.{$RUNTIME_SHIELD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy gateway:9090
+}
+
+api.{$RUNTIME_SHIELD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy gateway:5001
+}
+
+auth.{$RUNTIME_SHIELD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	reverse_proxy keycloak:8080
+}
+
+trace.{$RUNTIME_SHIELD_DOMAIN} {
+	import security_headers
+	encode zstd gzip
+	basic_auth {
+		{$OPENLIT_BASIC_AUTH_USER} {$OPENLIT_BASIC_AUTH_HASH}
+	}
+	reverse_proxy openlit:3000
+}

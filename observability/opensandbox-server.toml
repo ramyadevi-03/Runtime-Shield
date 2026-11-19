@@ -1,0 +1,63 @@
+# OpenSandbox lifecycle server configuration for Runtime Shield.
+# The API key is injected with OPENSANDBOX_SERVER_API_KEY.
+[server]
+host = "0.0.0.0"
+port = 8090
+max_sandbox_timeout_seconds = 900
+
+[proxy]
+# The lifecycle server runs on a Compose network while sandboxes are created
+# on Docker's default bridge.  Route through host-published ports.
+resolve_internal = false
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "docker"
+execd_image = "opensandbox/execd:v1.1.0"
+
+[store]
+type = "sqlite"
+path = "/data/opensandbox.db"
+
+[docker]
+network_mode = "bridge"
+host_ip = "host.docker.internal"
+# Keep sandbox control/data ports on the Docker bridge, not on public
+# interfaces.  The gateway reaches them through host.docker.internal.
+publish_host = "172.17.0.1"
+port_range_min = 40000
+port_range_max = 41000
+drop_capabilities = [
+  "AUDIT_WRITE",
+  "MKNOD",
+  "NET_ADMIN",
+  "NET_RAW",
+  "SYS_ADMIN",
+  "SYS_MODULE",
+  "SYS_PTRACE",
+  "SYS_TIME",
+  "SYS_TTY_CONFIG",
+]
+no_new_privileges = true
+pids_limit = 1024
+
+[ingress]
+mode = "direct"
+
+[egress]
+image = "opensandbox/egress:v1.1.7"
+# Credential Vault requires packet-level enforcement, not DNS-only mode.
+mode = "dns+nft"
+readiness_timeout_seconds = 30.0
+# The egress sidecar is attached to Docker's default bridge, so it cannot
+# resolve the Compose service name.  Export metrics to the collector's
+# bridge-gateway port instead.
+otlp_endpoint = "http://172.17.0.1:4318"
+
+[otel]
+enabled = true
+endpoint = "http://otel-collector:4318"
+service_name = "opensandbox-server"
+export_interval_millis = 15000

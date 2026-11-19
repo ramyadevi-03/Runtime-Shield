@@ -1,0 +1,40 @@
+# OpenSandbox provider runtime. This image contains MCP providers only: no
+# gateway, .env, Keycloak client secret, SPIRE private key, or LLM API key.
+FROM node:20-slim AS node-builder
+WORKDIR /app
+COPY package*.json tsconfig.json ./
+COPY src/ ./src/
+RUN npm ci && npm run build
+
+FROM node:20-slim
+WORKDIR /app
+
+# Python providers use the standard library. setpriv drops the provider to
+# UID/GID 10001, and bubblewrap is available for isolated one-shot workloads
+# inside the OpenSandbox sandbox when the runtime permits it.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-minimal \
+    bubblewrap \
+    util-linux \
+    && ln -s /usr/bin/python3 /usr/bin/python \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY package*.json ./
+COPY --from=node-builder /app/dist ./dist
+COPY --from=node-builder /app/node_modules ./node_modules
+COPY database_mcp.py scanner_mcp.py system_monitor_mcp.py ./
+COPY damn-vulnerable-llm-agent/transaction_db.py ./damn-vulnerable-llm-agent/transaction_db.py
+COPY requirements.txt ./
+# Public workshop fixtures only; no .env, TLS private keys or credentials.
+COPY secure-experiment-zone/ /opt/workspace-seed/
+
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin shield \
+    && mkdir -p /app/secure-experiment-zone /app/spire/certs /app/keycloak-tls /tmp/runtime-shield \
+    && chown -R shield:shield /app /tmp/runtime-shield
+
+# Execd starts the provider through a pipe-mode PTY and setpriv switches to
+# this UID for the actual MCP process.
+USER root
+ENV PYTHONUNBUFFERED=1

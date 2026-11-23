@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getKcClient } from "../utils/keycloak.js";
+import { safeReadFile, safeWriteFile, safeListDirectory } from "../utils/pathConfinement.js";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from 'node:url';
@@ -50,11 +51,7 @@ export function registerTools(server: any) {
     async ({ path: filePath }: any) => {
       try {
         console.error(`🔍 READ_FILE CALLED for: ${filePath}`);
-        // Standard reading - the bridge will intercept and block if unauthorized
-        if (!fs.existsSync(filePath)) {
-          return { content: [{ type: "text", text: `Error: File not found: ${filePath}` }] };
-        }
-        const content = fs.readFileSync(filePath, "utf-8");
+        const content = safeReadFile(filePath, process.env.RUNTIME_ROLE || "user");
         return { content: [{ type: "text", text: content }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `Read error: ${err.message}` }] };
@@ -71,10 +68,7 @@ export function registerTools(server: any) {
     async ({ path: dirPath }: any) => {
       try {
         console.error(`🔍 LIST_DIRECTORY CALLED for: ${dirPath}`);
-        if (!fs.existsSync(dirPath)) {
-          return { content: [{ type: "text", text: `Error: Directory not found: ${dirPath}` }] };
-        }
-        const files = fs.readdirSync(dirPath);
+        const files = safeListDirectory(dirPath, process.env.RUNTIME_ROLE || "user");
         return { content: [{ type: "text", text: files.join("\n") }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `List error: ${err.message}` }] };
@@ -92,7 +86,7 @@ export function registerTools(server: any) {
     async ({ path: filePath, content }: any) => {
       try {
         console.error(`🔍 WRITE_FILE CALLED for: ${filePath}`);
-        fs.writeFileSync(filePath, content);
+        safeWriteFile(filePath, content, process.env.RUNTIME_ROLE || "user");
         return { content: [{ type: "text", text: `✅ File written successfully to ${filePath}` }] };
       } catch (err: any) {
         return { content: [{ type: "text", text: `Write error: ${err.message}` }] };
@@ -449,4 +443,4 @@ export function registerTools(server: any) {
     }
   );
 }
-
+

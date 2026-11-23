@@ -88,9 +88,11 @@ from src.opensandbox_backend import (
     selected_backend,
     health_check as opensandbox_health_check,
 )
+from src.provider_runtime import ProviderProcessManager, ProviderStartupError
 
 
 WORKSHOP_FILESYSTEM_PROVIDER_URL = "http://filesystem-provider:8765"
+register_stdio_mcp_provider = None
 
 
 class FilesystemProviderUnavailable(RuntimeError):
@@ -386,6 +388,14 @@ def reload_tool_mappings():
         if "fetch_url" not in tool_map:
             tool_map["fetch_url"] = "bridge-internal"
             scope_map["fetch_url"] = "tool:read_file"
+        for fs_tool, fs_scope in [
+            ("read_file", "tool:read_file"),
+            ("write_file", "tool:write_file"),
+            ("list_directory", "tool:list_directory"),
+        ]:
+            if fs_tool not in tool_map:
+                tool_map[fs_tool] = "filesystem-provider"
+                scope_map[fs_tool] = fs_scope
         # Explicitly inject the vulnerable proxy tools so they pass zero-trust mapping checks
         for v_tool in ["vuln_read_file", "vuln_get_qotd", "vuln_get_current_ip", "vuln_run_diagnostic", "vuln_get_atlassian_status"]:
             tool_map[v_tool] = "keycloak-provider"
@@ -1727,7 +1737,7 @@ def redact_pii_with_presidio(text: str, is_raw: bool = False, skip_headers: bool
 
     # None = auto-detect ALL Presidio-supported entity types (no hardcoding)
     entities = None
-    exclude_entities = []
+    exclude_entities = ["DATE_TIME"]  # timestamps are not PII
     raw_operators = {
         "EMAIL_ADDRESS": "[REDACTED-EMAIL]",
         "US_SSN": "[REDACTED-SSN]",
@@ -1742,6 +1752,17 @@ def redact_pii_with_presidio(text: str, is_raw: bool = False, skip_headers: bool
         {"name": "Phone", "pattern": r'\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b', "placeholder": "[REDACTED-PHONE]"},
         {"name": "Titled Person Name", "pattern": r'\b(?:Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\b', "placeholder": "[REDACTED-NAME]"},
     ]
+
+    # --- PRE-PRESIDIO SSN PASS ---
+    # Run a typed SSN regex BEFORE Presidio so that any \d{3}-\d{2}-\d{4} token
+    # (including synthetic ones with reserved prefixes such as 000-xx that
+    # UsSsnRecognizer rejects) always receives [REDACTED-SSN] rather than the
+    # generic [PII REDACTED] placeholder Presidio assigns when it classifies the
+    # same span under a different entity type (e.g. NRP).
+    _ssn_pre = re.compile(r'\b\d{3}-\d{2}-\d{4}\b')
+    if _ssn_pre.search(text):
+        text = _ssn_pre.sub("[REDACTED-SSN]", text)
+        log("\u2702\ufe0f PII redacted via pre-Presidio SSN pass")
 
     if gateway_instance and gateway_instance.config and gateway_instance.config.pii:
         pii_cfg = gateway_instance.config.pii
@@ -1769,7 +1790,24 @@ def redact_pii_with_presidio(text: str, is_raw: bool = False, skip_headers: bool
                 r for r in results
                 if not (workshop_content_start <= r.start and r.end <= workshop_content_end)
             ]
-        results = [r for r in results if not any(kw in text[r.start:r.end].lower() for kw in ["keycloak", "spiffe", "opa", "runtime-shield", "runtime_shield"])]
+        # Protect exact system identifier spans only.
+        # Do not suppress neighboring personal information.
+        protected_pattern = re.compile(
+            r'(?i)\b(?:runtime[ _-]shield|keycloak|spiffe|opa|ssn)\b'
+        )
+
+        protected_spans = [
+            (match.start(), match.end())
+            for match in protected_pattern.finditer(text)
+        ]
+
+        results = [
+            r for r in results
+            if not any(
+                start <= r.start and r.end <= end
+                for start, end in protected_spans
+            )
+        ]
         if exclude_entities:
             results = [r for r in results if r.entity_type not in exclude_entities]
 
@@ -2118,6 +2156,97 @@ def provider_runtime_overrides(provider_name: str) -> tuple[list, dict]:
                 os.path.abspath(data_dir), "transactions.db"
             )
     return extra_paths, extra_env
+
+
+def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
+    provider = registration.get("provider_name")
+    command = registration.get("command")
+    args = registration.get("args") or []
+    if not isinstance(provider, str) or not provider:
+        raise ValueError("provider_name is required")
+    if not isinstance(command, str) or not command:
+        raise ValueError("command is required for stdio providers")
+    if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        raise ValueError("args must be a list of strings")
+
+    base_safe_keys = {
+        "SystemRoot", "SystemDrive", "TEMP", "TMP", "PATH", "PATHEXT",
+        "COMSPEC", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
+        "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_IDENTIFIER",
+        "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ALLUSERSPROFILE", "PUBLIC",
+        "HOMEDRIVE", "HOMEPATH",
+    }
+    provider_env = {}
+    for key in base_safe_keys:
+        if key in os.environ:
+            provider_env[key] = os.environ[key]
+        elif key.upper() in os.environ:
+            provider_env[key] = os.environ[key.upper()]
+    provider_env.update(
+        {
+            "SPIFFE_ENABLED": "true" if spiffe_cfg["enabled"] else "false",
+            "RUNTIME_ROLE": DEFAULT_ROLE,
+            "PROVIDER_NAME": provider,
+            "LOCAL_DEV_MODE": os.getenv("LOCAL_DEV_MODE", "false"),
+        }
+    )
+    if os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER", "false").lower() == "true":
+        provider_env["HOME"] = "/tmp"
+        provider_env["TMPDIR"] = "/tmp"
+
+    for key in (
+        "SPIRE_AGENT_SOCKET",
+        "SPIFFE_SVID_PATH",
+        "SPIFFE_BUNDLE_PATH",
+        "SPIFFE_BRIDGE_ID",
+        "SPIFFE_SERVER_ID",
+    ):
+        value = os.getenv(key)
+        if value is not None:
+            provider_env[key] = value
+
+    if provider == "keycloak-provider":
+        # Keep confidential client secrets in the gateway; providers receive
+        # only public verification settings and provider-bound JIT tokens.
+        for key in (
+            "KEYCLOAK_URL",
+            "KEYCLOAK_REALM",
+            "KEYCLOAK_JWKS_URL",
+            "KEYCLOAK_TOKEN_URL",
+            "SPIFFE_BRIDGE_ID",
+            "SPIFFE_SERVER_ID",
+            "SPIFFE_SVID_PATH",
+            "SPIFFE_BUNDLE_PATH",
+        ):
+            value = os.getenv(key)
+            if value is not None:
+                provider_env[key] = value
+        provider_env["KEYCLOAK_CLIENT_ID"] = os.getenv(
+            "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID",
+            "runtime-shield-keycloak-provider",
+        )
+    elif provider == "filesystem-provider":
+        # The filesystem provider needs public JIT verification settings only.
+        for key in (
+            "KEYCLOAK_URL",
+            "KEYCLOAK_REALM",
+            "KEYCLOAK_ISSUER_URL",
+            "KEYCLOAK_CLIENT_ID",
+        ):
+            value = os.getenv(key)
+            if value is not None:
+                provider_env[key] = value
+
+    extra_paths, extra_env = provider_runtime_overrides(provider)
+    provider_env.update(extra_env)
+    return {
+        "provider_name": provider,
+        "command": [command] + args,
+        "cwd": PROJECT_DIR,
+        "env": provider_env,
+        "allowed_paths": [workspace_dir] + extra_paths,
+    }
 
 
 def launch_sandboxed_node(cmd, cwd, env, allowed_paths=None, provider_name="unknown"):
@@ -3305,48 +3434,52 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
 
         path_match = re.search(r"(secure-experiment-zone[/\\][\w./\\-]+)", latest_prompt, re.IGNORECASE)
         target_path = path_match.group(1).rstrip(".,;:") if path_match else ""
-        inline_content_match = re.search(
-            r"with (?:exactly this|the following) content\s*:\s*(?:`(?P<backtick>[^`]*)`|\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)')",
-            latest_prompt,
-            re.IGNORECASE,
-        )
-        if inline_content_match:
-            requested_content = next(
-                content
-                for content in inline_content_match.groupdict().values()
-                if content is not None
-            )
-        else:
-            content_match = re.search(
-                r"with (?:exactly this|the following) content\s*:\s*\r?\n([\s\S]*)",
+        from src.librechat_intent import extract_quoted_write_file_content
+
+        requested_content = extract_quoted_write_file_content(latest_prompt)
+        if requested_content is None:
+            inline_content_match = re.search(
+                r"with (?:exactly this|the following) content\s*:\s*(?:`(?P<backtick>[^`]*)`|\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)')",
                 latest_prompt,
                 re.IGNORECASE,
             )
-            if content_match:
-                requested_content = content_match.group(1).rstrip("\r\n")
+            if inline_content_match:
+                requested_content = next(
+                    content
+                    for content in inline_content_match.groupdict().values()
+                    if content is not None
+                )
             else:
                 content_match = re.search(
-                    r"with (?:exactly this|the following) content\s*:\s*([^\r\n]+)",
+                    r"with (?:exactly this|the following) content\s*:\s*\r?\n([\s\S]*)",
                     latest_prompt,
                     re.IGNORECASE,
                 )
                 if content_match:
-                    requested_content = content_match.group(1).strip().rstrip(".")
+                    requested_content = content_match.group(1).rstrip("\r\n")
                 else:
                     content_match = re.search(
-                        r"with the text\s+([\"'])(.*?)\1",
+                        r"with (?:exactly this|the following) content\s*:\s*([^\r\n]+)",
                         latest_prompt,
-                        re.IGNORECASE | re.DOTALL,
+                        re.IGNORECASE,
                     )
                     if content_match:
-                        requested_content = content_match.group(2)
+                        requested_content = content_match.group(1).strip().rstrip(".")
                     else:
                         content_match = re.search(
-                            r"with the text\s+(.+?)\s*[.!?]?\s*$",
+                            r"with the text\s+([\"'])(.*?)\1",
                             latest_prompt,
                             re.IGNORECASE | re.DOTALL,
                         )
-                        requested_content = content_match.group(1).strip() if content_match else None
+                        if content_match:
+                            requested_content = content_match.group(2)
+                        else:
+                            content_match = re.search(
+                                r"with the text\s+(.+?)\s*[.!?]?\s*$",
+                                latest_prompt,
+                                re.IGNORECASE | re.DOTALL,
+                            )
+                            requested_content = content_match.group(1).strip() if content_match else None
 
         normalized_target = target_path.replace("\\", "/").strip("/")
         latest_user_index = max(
@@ -3377,6 +3510,7 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                     matching_write_call_ids.add(tool_call["id"])
 
         failed_write_call = False
+        hitl_denied_write_call = False
         for message in messages[latest_user_index + 1:]:
             if message.get("role") != "tool" or message.get("tool_call_id") not in matching_write_call_ids:
                 continue
@@ -3435,12 +3569,19 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                     }],
                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                 })
+            if normalized_result.strip().casefold() == "action denied by administrator approval.":
+                hitl_denied_write_call = True
             failed_write_call = True
 
         if failed_write_call:
             failure_message = (
-                "The write_file tool did not complete successfully. Check its tool error; "
-                "if Keycloak authorization expired, reconnect Runtime Shield HITL and retry."
+                "Access Denied: Your file write request was rejected by the administrator. "
+                "No file was created."
+                if hitl_denied_write_call
+                else (
+                    "The write_file tool did not complete successfully. Check its tool error; "
+                    "if Keycloak authorization expired, reconnect Runtime Shield HITL and retry."
+                )
             )
             completion_id = f"chatcmpl-{uuid.uuid4().hex}"
             created = int(time.time())
@@ -3832,6 +3973,403 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                 "message": "Cannot submit the repository read for approval: " + "; ".join(missing_requirements) + ".",
                 "type": "tool_configuration_error",
                 "code": "read_repository_unavailable",
+            }
+        })
+
+    is_read_request = not is_title_generation_request and not is_write_request and not is_repo_request and (
+        "read_file" in prompt_lower
+        or "readfile" in prompt_lower
+        or bool(re.search(r"\bread_file_mcp_[a-z0-9_-]+\b", prompt_lower))
+        or (
+            any(w in prompt_lower for w in ["read", "cat", "view", "open", "show", "display"])
+            and (
+                "secure-experiment-zone" in prompt_lower
+                or bool(re.search(r'\b(?:the\s+file|file)\s+([^\s]+)', prompt_lower))
+                or any(ext in prompt_lower for ext in [".txt", ".json", ".csv", ".yaml", ".yml", ".md", ".py", ".ts", ".js", ".conf", ".ini", ".log", "passwd", "shadow", "env"])
+            )
+            and not any(w in prompt_lower for w in ["write", "create", "save", "repository", "repo", "github", "keycloak", "users", "transaction", "active connection"])
+        )
+    )
+
+    if is_read_request:
+        available_tools = []
+        for tool in body.get("tools", []):
+            function = tool.get("function", {}) if isinstance(tool, dict) else {}
+            name = function.get("name", "")
+            if isinstance(name, str):
+                normalized_name = name.lower().replace("-", "_")
+                if normalized_name == "read_file" or normalized_name.startswith("read_file_mcp_"):
+                    available_tools.append(name)
+        if not available_tools and "tools" not in body:
+            available_tools = ["read_file"]
+
+        path_match = re.search(r"(secure-experiment-zone[/\\][\w./\\-]+)", latest_prompt, re.IGNORECASE)
+        if path_match:
+            target_path = path_match.group(1).rstrip(".,;:")
+        else:
+            file_match = re.search(r'(?:read_file|readfile|read|cat|view|show|open|file)\s+(?:the\s+file\s+)?([^\s\'"]+)', latest_prompt, re.IGNORECASE)
+            if file_match:
+                candidate = file_match.group(1).strip().rstrip(".,;:")
+                if candidate not in ("the", "a", "file", "it", "this"):
+                    target_path = candidate
+                else:
+                    target_path = "secure-experiment-zone/research_notes.txt"
+            else:
+                target_path = "secure-experiment-zone/research_notes.txt"
+
+        arg_match = re.search(r'path["\':\s=]+([^\s\'"}]+)', latest_prompt, re.IGNORECASE)
+        if arg_match:
+            target_path = arg_match.group(1).strip().rstrip(".,;:")
+
+        normalized_target = target_path.replace("\\", "/").strip("/")
+        latest_user_index = max(
+            (index for index, message in enumerate(messages) if message.get("role") == "user"),
+            default=-1,
+        )
+        matching_read_call_ids = set()
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "assistant":
+                continue
+            for tool_call in message.get("tool_calls", []):
+                function = tool_call.get("function", {})
+                tool_name = function.get("name", "").lower().replace("-", "_")
+                if tool_name != "read_file" and not tool_name.startswith("read_file_mcp_"):
+                    continue
+                if tool_call.get("id"):
+                    matching_read_call_ids.add(tool_call["id"])
+
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "tool" or message.get("tool_call_id") not in matching_read_call_ids:
+                continue
+            result_content = message.get("content", "")
+            if isinstance(result_content, list):
+                result_content = " ".join(
+                    item.get("text", "") for item in result_content if isinstance(item, dict)
+                )
+            elif not isinstance(result_content, str):
+                result_content = json.dumps(result_content)
+
+            redacted_content = redact_outbound_pii(result_content, user_role, user_id, "read_file")
+            if "error" in redacted_content.lower() or "denied" in redacted_content.lower() or "violation" in redacted_content.lower():
+                answer_message = f"Failed to read `{target_path}`: {redacted_content}"
+            else:
+                answer_message = f"📄 **File Contents (`{target_path}`)**:\n\n```\n{redacted_content}\n```"
+
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+            if body.get("stream"):
+                async def completed_read_chunks():
+                    for chunk in (
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": answer_message},
+                                "finish_reason": None,
+                            }],
+                        },
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        },
+                    ):
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(completed_read_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer_message},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        if available_tools and target_path:
+            tool_name = available_tools[0]
+            call_id = f"call_{uuid.uuid4().hex}"
+            arguments = json.dumps({"path": target_path})
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+
+            if body.get("stream"):
+                async def read_tool_call_chunks():
+                    chunks = [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": ""},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": {"arguments": arguments},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"},
+                    ]
+                    for chunk in chunks:
+                        yield f"data: {json.dumps({'id': completion_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_name, 'choices': [chunk]})}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(read_tool_call_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": arguments},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        missing_requirements = []
+        if not available_tools:
+            missing_requirements.append(
+                "select or enable the Runtime Shield MCP read_file tool in this chat"
+            )
+        if not target_path:
+            missing_requirements.append("specify the file path to read")
+        return JSONResponse(status_code=400, content={
+            "error": {
+                "message": "Cannot submit the read request: " + "; ".join(missing_requirements) + ".",
+                "type": "tool_configuration_error",
+                "code": "read_file_unavailable",
+            }
+        })
+
+    is_list_request = not is_title_generation_request and not is_write_request and not is_repo_request and not is_read_request and (
+        "list_directory" in prompt_lower
+        or "listdirectory" in prompt_lower
+        or bool(re.search(r"\blist_directory_mcp_[a-z0-9_-]+\b", prompt_lower))
+        or (
+            any(w in prompt_lower for w in ["list", "dir", "show", "display"])
+            and any(w in prompt_lower for w in ["directory", "folder", "files"])
+            and not any(w in prompt_lower for w in ["write", "create", "save", "repository", "repo", "github", "keycloak", "users", "transaction", "active connection"])
+        )
+    )
+
+    if is_list_request:
+        available_tools = []
+        for tool in body.get("tools", []):
+            function = tool.get("function", {}) if isinstance(tool, dict) else {}
+            name = function.get("name", "")
+            if isinstance(name, str):
+                normalized_name = name.lower().replace("-", "_")
+                if normalized_name == "list_directory" or normalized_name.startswith("list_directory_mcp_"):
+                    available_tools.append(name)
+        if not available_tools and "tools" not in body:
+            available_tools = ["list_directory"]
+
+        path_match = re.search(r"(?:in\s+(?:the\s+)?)((?:secure-experiment-zone)[/\\][\w./\\-]*|[.\w/-]+)", latest_prompt, re.IGNORECASE)
+        if path_match:
+            target_path = path_match.group(1).replace("\\", "/").strip("/").rstrip(".,;:")
+        else:
+            dir_match = re.search(r'(?:list_directory|listdirectory|dir|list)\s+(?:the\s+directory\s+|in\s+)?([^\s\'"]+)', latest_prompt, re.IGNORECASE)
+            if dir_match:
+                candidate = dir_match.group(1).strip().rstrip(".,;:")
+                if candidate not in ("files", "directory", "folder", "the", "a", "all", "in"):
+                    target_path = candidate
+                else:
+                    target_path = "secure-experiment-zone"
+            else:
+                target_path = "secure-experiment-zone"
+        if not target_path or target_path == ".":
+            target_path = "secure-experiment-zone"
+
+        arg_match = re.search(r'path["\':\s=]+([^\s\'"}]+)', latest_prompt, re.IGNORECASE)
+        if arg_match:
+            target_path = arg_match.group(1).strip().rstrip(".,;:")
+
+        normalized_target = target_path.replace("\\", "/").strip("/")
+        latest_user_index = max(
+            (index for index, message in enumerate(messages) if message.get("role") == "user"),
+            default=-1,
+        )
+        matching_list_call_ids = set()
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "assistant":
+                continue
+            for tool_call in message.get("tool_calls", []):
+                function = tool_call.get("function", {})
+                tool_name = function.get("name", "").lower().replace("-", "_")
+                if tool_name != "list_directory" and not tool_name.startswith("list_directory_mcp_"):
+                    continue
+                if tool_call.get("id"):
+                    matching_list_call_ids.add(tool_call["id"])
+
+        for message in messages[latest_user_index + 1:]:
+            if message.get("role") != "tool" or message.get("tool_call_id") not in matching_list_call_ids:
+                continue
+            result_content = message.get("content", "")
+            if isinstance(result_content, list):
+                result_content = " ".join(
+                    item.get("text", "") for item in result_content if isinstance(item, dict)
+                )
+            elif not isinstance(result_content, str):
+                result_content = json.dumps(result_content)
+
+            if "error" in result_content.lower() or "denied" in result_content.lower() or "violation" in result_content.lower():
+                answer_message = f"Failed to list directory `{target_path}`: {result_content}"
+            else:
+                answer_message = f"📂 **Directory Listing (`{target_path}`)**:\n\n{result_content}"
+
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+            if body.get("stream"):
+                async def completed_list_chunks():
+                    for chunk in (
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": answer_message},
+                                "finish_reason": None,
+                            }],
+                        },
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        },
+                    ):
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(completed_list_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": answer_message},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        if available_tools and target_path:
+            tool_name = available_tools[0]
+            call_id = f"call_{uuid.uuid4().hex}"
+            arguments = json.dumps({"path": target_path})
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+
+            if body.get("stream"):
+                async def list_tool_call_chunks():
+                    chunks = [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": ""},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": {"arguments": arguments},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"},
+                    ]
+                    for chunk in chunks:
+                        yield f"data: {json.dumps({'id': completion_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_name, 'choices': [chunk]})}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(list_tool_call_chunks(), media_type="text/event-stream")
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": arguments},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
+
+        missing_requirements = []
+        if not available_tools:
+            missing_requirements.append(
+                "select or enable the Runtime Shield MCP list_directory tool in this chat"
+            )
+        if not target_path:
+            missing_requirements.append("specify the directory path to list")
+        return JSONResponse(status_code=400, content={
+            "error": {
+                "message": "Cannot submit the directory listing: " + "; ".join(missing_requirements) + ".",
+                "type": "tool_configuration_error",
+                "code": "list_directory_unavailable",
             }
         })
 
@@ -4453,42 +4991,10 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                     target_path = dir_match.group(1).strip()
                 else:
                     target_path = "secure-experiment-zone"
-            
-            pol_inp = {
-                "user": {"id": user_id, "role": user_role, "scopes": []},
-                "workload": {"spiffe_id": "spiffe://runtime-shield/llm-agent"},
-                "agent": {"id": "spiffe://runtime-shield/llm-agent", "risk_score": 0},
-                "mcp": {"server": "filesystem-provider", "tool": "list_directory", "action": "call"},
-                "resource": {"path": target_path},
-                "request": {"contains_pii": False, "prompt_injection_detected": False, "original_args": {"path": target_path}}
-            }
-            pol_dec = active_policy_engine.evaluate_policy(pol_inp) if active_policy_engine else {"allow": False, "reason": "No policy engine"}
-            
-            if pol_dec.get("allow"):
-                dashboard_state.add_event({
-                    "action": "allow",
-                    "tool": "list_directory",
-                    "agent": f"user-{user_id}",
-                    "identity": "spiffe://runtime-shield/llm-agent",
-                    "reason": pol_dec.get("reason", "Sandbox Access: Authorized experiment zone operations."),
-                    "severity": "info",
-                    "stage": "policy-engine",
-                    "timestamp": time.time()
-                })
-                text = f"📂 **Directory Listing (`{target_path}`)**:\n\n* `research_notes.txt`\n* `claude-desktop.json`\n* `experiment_data.csv`\n* `config.yaml`"
-            else:
-                reason = pol_dec.get("reason", "Security violation: Unauthorized filesystem access attempt.")
-                dashboard_state.add_event({
-                    "action": "deny",
-                    "tool": "list_directory",
-                    "agent": f"user-{user_id}",
-                    "identity": "spiffe://runtime-shield/llm-agent",
-                    "reason": reason,
-                    "severity": "high",
-                    "stage": "policy-engine",
-                    "timestamp": time.time()
-                })
-                text = f"🛡️ **Security Violation Detected**\n\nThe Secure Runtime Shield Policy Firewall has intercepted and blocked an unauthorized directory listing:\n* **Tool**: `list_directory`\n* **Target**: `{target_path}`\n* **Reason**: {reason}\n* **Action**: **BLOCKED (DENY)**"
+            text = (
+                f"Direct Python filesystem shortcuts have been disabled for security. "
+                f"Please invoke the Runtime Shield MCP tool `list_directory` to inspect `{target_path}` safely through OpenSandbox."
+            )
             formatted = format_final_answer(text)
             return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
         elif not list_dir_called:
@@ -4540,58 +5046,10 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                 else:
                     target_path = original_query.strip().split()[-1]
             target_path = target_path.replace("\\", "/").strip()
-            
-            # Policy evaluation via active_policy_engine
-            pol_inp = {
-                "user": {"id": user_id, "role": user_role, "scopes": []},
-                "workload": {"spiffe_id": "spiffe://runtime-shield/llm-agent"},
-                "agent": {"id": "spiffe://runtime-shield/llm-agent", "risk_score": 0},
-                "mcp": {"server": "filesystem-provider", "tool": "read_file", "action": "call"},
-                "resource": {"path": target_path},
-                "request": {"contains_pii": False, "prompt_injection_detected": False, "original_args": {"path": target_path}}
-            }
-            pol_dec = active_policy_engine.evaluate_policy(pol_inp) if active_policy_engine else {"allow": False, "reason": "No policy engine"}
-            
-            if pol_dec.get("allow"):
-                dashboard_state.add_event({
-                    "action": "allow",
-                    "tool": "read_file",
-                    "agent": f"user-{user_id}",
-                    "identity": "spiffe://runtime-shield/llm-agent",
-                    "reason": pol_dec.get("reason", "Sandbox Access: Authorized experiment zone operations."),
-                    "severity": "info",
-                    "stage": "policy-engine",
-                    "timestamp": time.time()
-                })
-                try:
-                    file_path = resolve_workspace_file_path(target_path)
-                    if file_path.is_file():
-                        real_content = file_path.read_text(encoding="utf-8", errors="ignore")
-                    else:
-                        real_content = f"File not found: {target_path}"
-                    real_content = redact_outbound_pii(
-                        real_content,
-                        user_role,
-                        user_id,
-                        "read_file",
-                    )
-                except (OSError, ValueError) as exc:
-                    log(f"File read rejected or failed ({type(exc).__name__})")
-                    real_content = "Unable to read the requested file within the project workspace."
-                text = f"📄 **File Contents (`{target_path}`)**:\n\n```\n{real_content}\n```"
-            else:
-                reason = pol_dec.get("reason", "Security violation: Potential directory traversal detected.")
-                dashboard_state.add_event({
-                    "action": "deny",
-                    "tool": "read_file",
-                    "agent": f"user-{user_id}",
-                    "identity": "spiffe://runtime-shield/llm-agent",
-                    "reason": reason,
-                    "severity": "high",
-                    "stage": "policy-engine",
-                    "timestamp": time.time()
-                })
-                text = f"🛡️ **Security Violation Detected**\n\nThe Secure Runtime Shield Policy Firewall has intercepted and blocked an unauthorized tool execution attempt:\n* **Tool**: `read_file`\n* **Target**: `{target_path}`\n* **Reason**: {reason}\n* **Action**: **BLOCKED (DENY)**"
+            text = (
+                f"Direct Python filesystem shortcuts have been disabled for security. "
+                f"Please invoke the Runtime Shield MCP tool `read_file` to read `{target_path}` safely through OpenSandbox."
+            )
             formatted = format_final_answer(text)
             return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
         elif not read_file_called:
@@ -5490,6 +5948,15 @@ async def chat_completions_proxy(request: Request):
     # 4. Inbound Security Checks: Dynamic Policy Evaluation via Active Policy Engine (YAML/OPA)
     prompt_canonical_tool = None
     prompt_target_path = ""
+
+    from src.librechat_intent import (
+        classify_explicit_tool_intent,
+        has_verified_policy_context,
+    )
+    explicit_tool, explicit_path = classify_explicit_tool_intent(actual_user_query, body)
+    if explicit_tool:
+        prompt_canonical_tool = explicit_tool
+        prompt_target_path = explicit_path
     
     if not prompt_canonical_tool and semantic_parser_instance:
         try:
@@ -5564,15 +6031,19 @@ async def chat_completions_proxy(request: Request):
         prompt_target_path = ""
 
     if prompt_canonical_tool:
-        spiffe_id_ctx = "spiffe://runtime-shield/workload/chat-completion"
+        spiffe_id_ctx = "spiffe://runtime-shield/llm-agent"
+        verified_scopes = _verified_scope_list(claims) if claims else []
+        verified_subject = claims.get("sub", "") if claims else ""
         policy_input = {
             "user": {
                 "id": user_id or user_sub,
+                "sub": verified_subject,
                 "role": user_role,
-                "scopes": []
+                "scopes": verified_scopes,
             },
             "workload": {
-                "spiffe_id": spiffe_id_ctx
+                "spiffe_id": spiffe_id_ctx,
+                "id": spiffe_id_ctx,
             },
             "agent": {
                 "id": spiffe_id_ctx,
@@ -5595,7 +6066,9 @@ async def chat_completions_proxy(request: Request):
 
         # Evaluate Active Policy Engine
         prompt_decision = None
-        if active_policy_engine:
+        if active_policy_engine and has_verified_policy_context(
+            verified_subject, verified_scopes
+        ):
             try:
                 prompt_decision = active_policy_engine.evaluate_policy(policy_input)
             except Exception as policy_error:
@@ -5608,6 +6081,12 @@ async def chat_completions_proxy(request: Request):
                     "risk_delta": 100,
                     "rule_id": "block-honeypots",
                 }
+        elif active_policy_engine:
+            log(
+                "ℹ️ Prompt-level policy precheck deferred: verified subject/scope "
+                "unavailable; actual tool execution remains subject to authentication "
+                "and policy enforcement."
+            )
 
         # Hardcoded RBAC check for Keycloak tools before any policy evaluation
         if prompt_canonical_tool in ("keycloak_list_users", "keycloak_revoke_user_sessions", "keycloak_run_drills") and user_role != "admin":
@@ -6576,6 +7055,40 @@ async def librechat_mcp_endpoint(request: Request):
                         "additionalProperties": False,
                     },
                 }, {
+                    "name": "read_file",
+                    "description": (
+                        "Read a file through the Runtime Shield OpenSandbox filesystem provider. "
+                        "Standard-user operations must target secure-experiment-zone/."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "A relative path under secure-experiment-zone/.",
+                            },
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                }, {
+                    "name": "list_directory",
+                    "description": (
+                        "List contents of a directory through the Runtime Shield OpenSandbox "
+                        "filesystem provider. Standard-user operations must target secure-experiment-zone/."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "A relative path under secure-experiment-zone/.",
+                            },
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                }, {
                     "name": "github.read_repository",
                     "description": "Read the fixed local Runtime Shield demo repository through the credential broker.",
                     "inputSchema": {
@@ -6635,7 +7148,7 @@ async def librechat_mcp_endpoint(request: Request):
         )
 
     params = body.get("params")
-    if not isinstance(params, dict) or params.get("name") not in {"write_file", "github.read_repository", SANDBOX_TOOL}:
+    if not isinstance(params, dict) or params.get("name") not in {"write_file", "read_file", "list_directory", "github.read_repository", SANDBOX_TOOL}:
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": request_id, "error": {
@@ -7218,14 +7731,13 @@ async def execute_tool_proxy(request: Request):
 
     # --- HUMAN IN THE LOOP (HITL) APPROVAL INTERCEPTION ---
     HIGH_RISK_TOOLS = {"write_file", "keycloak_revoke_user_sessions", "keycloak_quarantine_user", "ScanSecrets"}
-    is_high_risk = (
-        bool(is_sandbox_tool(tool_name))
-        or bool(credential_tool and credential_tool["requires_hitl"])
-        or (
-            tool_name in HIGH_RISK_TOOLS
-            or decision.get("risk_delta", 0) >= 10
-            or decision.get("quarantine", False)
-        )
+    from src.librechat_intent import requires_hitl
+    is_high_risk = requires_hitl(
+        tool_name,
+        risk_delta=decision.get("risk_delta", 0),
+        quarantine=decision.get("quarantine", False),
+        credential_requires_hitl=bool(credential_tool and credential_tool["requires_hitl"]),
+        sandbox_tool=bool(is_sandbox_tool(tool_name)),
     )
     
     if is_high_risk:
@@ -7282,7 +7794,10 @@ async def execute_tool_proxy(request: Request):
             return JSONResponse(status_code=403, content={"error": "HITL Approval Timeout. Action denied."})
             
         approval_state = pending_approvals.pop(req_id, None)
-        if not approval_state or approval_state["decision"] != "approve":
+        from src.librechat_intent import hitl_approval_allows_execution
+        if not approval_state or not hitl_approval_allows_execution(
+            approval_state.get("decision", "")
+        ):
             log(f"🚫 [HITL] Admin DENIED/BLOCKED execution of tool '{tool_name}' (req_id={req_id})")
             finish_operation_span(hitl_span, attributes={"hitl.decision": "deny"})
             return JSONResponse(status_code=403, content={"error": "Action denied by administrator approval."})
@@ -9574,94 +10089,34 @@ setInterval(() => {
         tool_map[t["tool_name"]] = t["provider_name"]
         scope_map[t["tool_name"]] = t["scope"]
 
+    for fs_tool, fs_scope in [
+        ("read_file", "tool:read_file"),
+        ("write_file", "tool:write_file"),
+        ("list_directory", "tool:list_directory"),
+    ]:
+        if fs_tool not in tool_map:
+            tool_map[fs_tool] = "filesystem-provider"
+            scope_map[fs_tool] = fs_scope
+
     # Inject proxy tools for the vulnerable MCP servers
     for v_tool in ["vuln_read_file", "vuln_get_qotd", "vuln_get_current_ip", "vuln_run_diagnostic", "vuln_get_atlassian_status"]:
         tool_map[v_tool] = "keycloak-provider"
         scope_map[v_tool] = f"tool:{v_tool}"
 
-    # Strict base allowlist of safe system keys needed for Node/subprocesses on Windows
-    base_safe_keys = {
-        "SystemRoot", "SystemDrive", "TEMP", "TMP", "PATH", "PATHEXT", 
-        "COMSPEC", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", 
-        "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", 
-        "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_IDENTIFIER", 
-        "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ALLUSERSPROFILE", "PUBLIC", 
-        "HOMEDRIVE", "HOMEPATH"
-    }
-
+    provider_start_specs = {}
     for r in active_mcp_servers:
         provider = r["provider_name"]
         transport = r.get("transport", "stdio")
-        
+
         if transport == "stdio":
-            cmd = [r["command"]] + (r.get("args") or [])
-            log(f"🚀 Launching Local MCP Provider [{provider}]: {' '.join(cmd)}")
-            
-            # Build strict separate environment block for each child process (Phase 1)
-            provider_env = {}
-            for k in base_safe_keys:
-                if k in os.environ:
-                    provider_env[k] = os.environ[k]
-                elif k.upper() in os.environ:
-                    provider_env[k] = os.environ[k.upper()]
-                    
-            provider_env["SPIFFE_ENABLED"] = "true" if spiffe_cfg["enabled"] else "false"
-            provider_env["RUNTIME_ROLE"] = DEFAULT_ROLE
-            provider_env["PROVIDER_NAME"] = provider
-            # Local development relies on the HS256 mock-JIT path implemented
-            # by the provider wrappers (src/tools/rbac.ts). Propagate the
-            # explicit dev switch so the sandboxed provider accepts the
-            # bridge-minted mock token; production leaves it unset/false.
-            provider_env["LOCAL_DEV_MODE"] = os.getenv("LOCAL_DEV_MODE", "false")
-            if os.path.exists("/.dockerenv") or os.getenv("DOCKER_CONTAINER", "false").lower() == "true":
-                provider_env["HOME"] = "/tmp"
-                provider_env["TMPDIR"] = "/tmp"
-            
-            # Pass Spire/Spiffe variables to stdio subprocesses for workload attestation
-            for k in ["SPIRE_AGENT_SOCKET", "SPIFFE_SVID_PATH", "SPIFFE_BUNDLE_PATH", "SPIFFE_BRIDGE_ID", "SPIFFE_SERVER_ID"]:
-                val = os.getenv(k)
-                if val is not None:
-                    provider_env[k] = val
-            
-            if provider == "keycloak-provider":
-                # The confidential client secret stays in the gateway. The provider
-                # receives only public JWKS configuration and a short-lived,
-                # provider-bound JIT token per call. Never put the client secret
-                # in the OpenSandbox environment.
-                for k in ("KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_JWKS_URL", "KEYCLOAK_TOKEN_URL",
-                          "SPIFFE_BRIDGE_ID", "SPIFFE_SERVER_ID", "SPIFFE_SVID_PATH", "SPIFFE_BUNDLE_PATH"):
-                    val = os.getenv(k)
-                    if val is not None:
-                        provider_env[k] = val
-                provider_env["KEYCLOAK_CLIENT_ID"] = os.getenv(
-                    "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID",
-                    "runtime-shield-keycloak-provider",
-                )
-            elif provider == "filesystem-provider":
-                # filesystem-provider gets NO Keycloak secrets and NO NVIDIA API keys, but needs public Keycloak URL and Realm for JIT token verification!
-                for k in ["KEYCLOAK_URL", "KEYCLOAK_REALM", "KEYCLOAK_ISSUER_URL", "KEYCLOAK_CLIENT_ID"]:
-                    val = os.getenv(k)
-                    if val is not None:
-                        provider_env[k] = val
-            
-            extra_paths, extra_env = provider_runtime_overrides(provider)
-            provider_env.update(extra_env)
             try:
-                proc = launch_sandboxed_node(
-                    cmd,
-                    cwd=PROJECT_DIR,
-                    env=provider_env,
-                    allowed_paths=[WORKSPACE_DIR] + extra_paths,
-                    provider_name=provider
-                )
-                mcp_processes[provider] = proc
-            except Exception as sandbox_error:
-                # Do not crash the gateway when the OpenSandbox control plane is
-                # unavailable. The provider stays absent, so every tool routed
-                # to it fails closed with HTTP 503 at execution time.
+                spec = build_provider_launch_spec(r, WORKSPACE_DIR, spiffe_cfg)
+                provider_start_specs[provider] = (r, spec)
+                log(f"📋 Prepared sandboxed MCP Provider [{provider}]")
+            except Exception as spec_error:
                 log(
-                    f"🚫 [PROVIDER SANDBOX UNAVAILABLE] '{provider}' was not started "
-                    f"({type(sandbox_error).__name__}); its tools will fail closed."
+                    f"🚫 [PROVIDER SANDBOX UNAVAILABLE] '{provider}' was not prepared "
+                    f"({type(spec_error).__name__}); its tools will fail closed."
                 )
         elif transport == "sse":
             url = r.get("url")
@@ -10300,6 +10755,11 @@ setInterval(() => {
                         # Fallback: if tool is not in map (e.g. list_tools), send to ALL or first one
                         if method in ("tools/list", "listTools", "notifications/initialized", "notifications/cancelled"):
                             for p_name, p_proc in mcp_processes.items():
+                                if (
+                                    method == "notifications/initialized"
+                                    and p_name in provider_process_manager.initialization_results
+                                ):
+                                    continue
                                 if p_proc.stdin:
                                     p_proc.stdin.write(line)
                                     p_proc.stdin.flush()
@@ -10321,6 +10781,21 @@ setInterval(() => {
                         elif method in ("initialize", "ping"):
                             # Send initialize to only ONE provider to prevent duplicate response IDs
                             if mcp_processes:
+                                if method == "initialize":
+                                    first_provider = next(iter(mcp_processes))
+                                    init_result = provider_process_manager.initialization_results.get(
+                                        first_provider
+                                    )
+                                    if init_result is not None:
+                                        response = {
+                                            "jsonrpc": "2.0",
+                                            "id": data.get("id"),
+                                            "result": init_result,
+                                        }
+                                        with stdout_lock:
+                                            protocol_stdout.write(json.dumps(response) + "\n")
+                                            protocol_stdout.flush()
+                                        continue
                                 first_proc = next(iter(mcp_processes.values()))
                                 if first_proc.stdin:
                                     first_proc.stdin.write(line)
@@ -10460,6 +10935,78 @@ setInterval(() => {
         except Exception as e:
             log(f"Node stderr thread error: {e}")
 
+    provider_process_manager = ProviderProcessManager(
+        processes=mcp_processes,
+        launcher=launch_sandboxed_node,
+        output_relay=output_from_node,
+        stderr_relay=stderr_from_node,
+    )
+
+    for provider, (_registration, spec) in provider_start_specs.items():
+        try:
+            provider_process_manager.start(
+                **spec,
+                initialize=False,
+            )
+            log(f"✅ Sandboxed MCP Provider [{provider}] started with output relays")
+        except ProviderStartupError as startup_error:
+            log(
+                f"🚫 [PROVIDER SANDBOX UNAVAILABLE] '{provider}' was not started "
+                f"({type(startup_error).__name__}); its tools will fail closed."
+            )
+
+    def register_stdio_provider(payload):
+        provider_name = payload.get("provider_name")
+        spec = build_provider_launch_spec(payload, WORKSPACE_DIR, spiffe_cfg)
+        mcp_id = payload.get("mcp_id")
+        if not mcp_id:
+            existing = next(
+                (
+                    registration
+                    for registration in telemetry.get_mcp_registry()
+                    if registration.get("provider_name") == provider_name
+                    and registration.get("transport") == "stdio"
+                ),
+                None,
+            )
+            mcp_id = (
+                existing.get("mcp_id")
+                if existing
+                else f"mcp-{str(uuid.uuid4())[:8]}"
+            )
+        command = payload["command"]
+        args = payload.get("args") or []
+        active = int(payload.get("active", 1))
+
+        def persist_registration():
+            telemetry.register_mcp(
+                mcp_id=mcp_id,
+                provider_name=provider_name,
+                transport="stdio",
+                command=command,
+                args=args,
+                url=None,
+                active=active,
+            )
+
+        provider_process_manager.start(
+            **spec,
+            initialize=True,
+            on_registered=persist_registration,
+        )
+        provider_start_specs[provider_name] = (payload, spec)
+        reload_tool_mappings()
+        active_provider_count = sum(
+            1 for registration in telemetry.get_mcp_registry()
+            if registration.get("active") == 1
+        )
+        with tools_list_aggregator.lock:
+            tools_list_aggregator.provider_count = active_provider_count
+        return mcp_id
+
+    global register_stdio_mcp_provider
+    register_stdio_mcp_provider = register_stdio_provider
+
     # =========================
     # CLEANUP
     # =========================
@@ -10487,17 +11034,6 @@ setInterval(() => {
 
     input_thread = threading.Thread(target=input_to_node, daemon=True)
     input_thread.start()
-
-    output_threads = []
-    stderr_threads = []
-
-    for name, proc in mcp_processes.items():
-        t_out = threading.Thread(target=output_from_node, args=(name, proc), daemon=True)
-        t_err = threading.Thread(target=stderr_from_node, args=(name, proc), daemon=True)
-        t_out.start()
-        t_err.start()
-        output_threads.append(t_out)
-        stderr_threads.append(t_err)
 
     log("⌛ Multi-MCP Bridge & Dashboard active and running...")
 

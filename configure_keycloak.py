@@ -927,6 +927,36 @@ def _ensure_realm_roles_scope(session: KeycloakSession, client: dict) -> None:
     print(f"[OK] Enabled realm-role claims for '{client_id}'")
 
 
+def _ensure_optional_client_scopes(session: KeycloakSession, client: dict, scope_names: list[str]) -> None:
+    client_id = client["clientId"]
+    scopes_response = session.request(
+        "GET",
+        f"{KEYCLOAK_URL}/admin/realms/{REALM}/client-scopes",
+        timeout=10,
+    )
+    if scopes_response.status_code != 200:
+        raise RuntimeError(
+            f"Could not list client scopes for '{client_id}': HTTP {scopes_response.status_code}"
+        )
+
+    scopes = {scope.get("name"): scope for scope in scopes_response.json()}
+    for scope_name in scope_names:
+        scope = scopes.get(scope_name)
+        if not scope:
+            print(f"[WARNING] Client scope '{scope_name}' does not exist")
+            continue
+        response = session.request(
+            "PUT",
+            f"{KEYCLOAK_URL}/admin/realms/{REALM}/clients/{client['id']}/optional-client-scopes/{scope['id']}",
+            timeout=10,
+        )
+        if response.status_code not in (200, 204):
+            raise RuntimeError(
+                f"Could not add optional scope '{scope_name}' to '{client_id}': HTTP {response.status_code}"
+            )
+    print(f"[OK] Ensured optional OAuth scopes for '{client_id}'")
+
+
 def configure_librechat_oidc_client(session: KeycloakSession) -> None:
     """Create a dedicated OIDC browser-login client without changing Runtime Shield clients."""
     client_id = os.getenv("OPENID_CLIENT_ID", "runtime-shield-librechat")
@@ -1039,6 +1069,21 @@ def configure_librechat_oidc_client(session: KeycloakSession) -> None:
             print(f"[OK] Wrote RUNTIME_SHIELD_MCP_CLIENT_SECRET to {DOTENV_PATH}")
     _ensure_realm_roles_scope(session, mcp_client)
     _ensure_group_mapper(session, mcp_client)
+    _ensure_optional_client_scopes(
+        session,
+        mcp_client,
+        [
+            "offline_access",
+            "repository:read",
+            "tool:read_file",
+            "tool:write_file",
+            "tool:list_directory",
+            "tool:keycloak_read",
+            "tool:keycloak_admin",
+            "tool:keycloak_report",
+            "tool:admin_internal",
+        ],
+    )
 
     mcp_attrs = mcp_client.get("attributes", {}) or {}
     if mcp_attrs.get("access.token.lifespan") != "3600":
@@ -1271,6 +1316,7 @@ def configure_librechat_oidc_only():
         print("[ERROR] Could not acquire a Keycloak admin token. No OIDC changes were made.")
         sys.exit(1)
 
+    configure_client_scopes(session)
     configure_librechat_oidc_client(session)
     configure_frontend_url(session)
     print("\n[OK] LibreChat OIDC setup complete.")

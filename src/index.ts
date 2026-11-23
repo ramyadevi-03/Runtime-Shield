@@ -58,13 +58,13 @@ function applyNodeRuntimeContainment() {
     net.Socket.prototype.connect = function(options: any, cb: any) {
       let host = "";
       let port: any = 0;
-      
+
       // Unpack wrapped options array (Node/Undici internal argument normalization)
       let parsedOptions = options;
       if (Array.isArray(parsedOptions)) {
         parsedOptions = parsedOptions[0];
       }
-      
+
       if (parsedOptions && typeof parsedOptions === "object") {
         host = parsedOptions.host || "localhost";
         port = parsedOptions.port;
@@ -72,10 +72,10 @@ function applyNodeRuntimeContainment() {
         port = options;
         host = arguments[1] || "localhost";
       }
-      
+
       // Normalize port to a number in case it was passed as a string "8080"
       const portNum = typeof port === "string" ? parseInt(port, 10) : port;
-      
+
       const isLocalhost = host === "localhost" || host === "127.0.0.1" || host === "::1";
       const isLegacyLocal = isLocalhost && (portNum === 8080 || portNum === 8083);
       const configuredEndpoints = [
@@ -138,6 +138,7 @@ registerTools(server);
 
 // --- AGENT IDENTITY HARDENING (JIT TOKENS) ---
 import { verifyJitToken, verifyAuthContext, AuthContext } from "./tools/rbac.js";
+import { validateAndConfinePath } from "./utils/pathConfinement.js";
 
 const TOOL_SCOPES: Record<string, string> = {
   "read_file": "tool:read_file",
@@ -172,7 +173,7 @@ function wrapToolsWithJitVerification(serverInstance: any) {
 
     (toolObj as any).handler = async (args: any, extra: any) => {
       console.error(`🔒 [JIT Security Gateway] Intercepted tool call: '${toolName}'`);
-      
+
       const expectedScope = TOOL_SCOPES[toolName] || `tool:${toolName}`;
       const expectedAudience = process.env.KEYCLOAK_AUDIENCE || process.env.KEYCLOAK_CLIENT_ID || "admin-cli";
       const requiredRole = TOOL_ROLE_POLICY[toolName]; // could be admin or undefined
@@ -193,46 +194,15 @@ function wrapToolsWithJitVerification(serverInstance: any) {
 
       console.error(`🔒 [JIT Security Gateway] AUTH_CONTEXT_SOURCE=${authSource}`);
 
-      // Centralized Filesystem Root Containment & Traversal Hardening (Phase 1)
+      // Centralized Filesystem Root Containment & Traversal Hardening
       if (["read_file", "write_file", "list_directory"].includes(toolName)) {
         const filePath = args.path;
         if (filePath && typeof filePath === "string") {
-          // 1. Normalize separators
-          let normalizedPath = filePath.replace(/\\/g, "/");
-          const pathSegments = normalizedPath.split("/").map((segment: string) => segment.toLowerCase());
-          if (pathSegments.some((segment: string) => segment === ".env" || segment.startsWith(".env.") || segment.startsWith(".env-"))) {
-            console.error(`❌ [JIT Security Gateway] DENIED: Sensitive environment file path blocked: '${filePath}'`);
-            throw new Error("Security Violation: Environment and secret files are not accessible through filesystem tools.");
-          }
-          
-          // 2. Traversal and absolute path pattern checks
-          const segments = normalizedPath.split("/").map((s: string) => s.trim()).filter(Boolean);
-          const hasTraversal = segments.includes("..") || segments.some(s => s === ".." || s.startsWith("..") || s.endsWith(".."));
-          const hasTrailingDot = normalizedPath.endsWith("/.") || normalizedPath.endsWith("/..") || normalizedPath === "." || normalizedPath === "..";
-          const isAbsolute = normalizedPath.startsWith("/") || normalizedPath.includes(":") || normalizedPath.startsWith("//");
-          
-          if (hasTraversal || hasTrailingDot || isAbsolute) {
-            console.error(`❌ [JIT Security Gateway] DENIED: Traversal or absolute path attempt blocked inside MCP: '${filePath}'`);
-            throw new Error(`Security Violation: Directory traversal or absolute path attempt detected: '${filePath}'`);
-          }
-
-          // 3. Resolve to absolute paths
-          const projectRoot = path.resolve(process.cwd());
-          const allowedRoot = path.resolve(projectRoot, "secure-experiment-zone");
-          const resolvedPath = path.resolve(projectRoot, normalizedPath);
-
           const role = authContext?.requiredRole || process.env.RUNTIME_ROLE || "user";
-          if (role !== "admin") {
-            // Verify path is strictly within the allowed zone
-            if (resolvedPath !== allowedRoot && !resolvedPath.startsWith(allowedRoot + path.sep) && !resolvedPath.startsWith(allowedRoot + "/")) {
-              console.error(`❌ [JIT Security Gateway] DENIED: Path '${filePath}' resolves to '${resolvedPath}' which escapes allowed zone '${allowedRoot}' for role '${role}'`);
-              throw new Error(`Security Violation: Path '${filePath}' is outside the authorized secure-experiment-zone`);
-            }
-          }
-          
-          // Update the argument to normalized absolute path
-          args.path = resolvedPath;
-          console.error(`🔒 [JIT Security Gateway] Path validated & normalized: '${resolvedPath}'`);
+          const mode = toolName === "write_file" ? "write" : (toolName === "list_directory" ? "list" : "read");
+          const { canonicalPath } = validateAndConfinePath(filePath, mode, role);
+          args.path = canonicalPath;
+          console.error(`🔒 [JIT Security Gateway] Path validated & normalized: '${canonicalPath}'`);
         }
       }
 
@@ -279,7 +249,7 @@ wrapToolsWithJitVerification(server);
 async function main() {
     console.error("🔐 Initializing SPIFFE Workload Attestation...");
     const attestation = await verifySpiffeIdentity().catch(err => ({ valid: false, error: err.message })) as any;
-    
+
     if (!attestation.valid) {
         console.error(`❌ SPIFFE Attestation Failed: ${attestation.error || "Unknown error"}`);
         process.exit(1);

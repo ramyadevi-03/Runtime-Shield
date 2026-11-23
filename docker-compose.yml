@@ -14,8 +14,6 @@ services:
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "false"
     ports:
       - "127.0.0.1:8083:8080"
-      # Reachable by OpenSandbox provider containers on the Docker bridge.
-      - "172.17.0.1:8083:8080"
       - "8443:8443"
     volumes:
       - keycloak-data:/opt/keycloak/data
@@ -174,8 +172,8 @@ services:
       - OPENSANDBOX_PROVIDER_IMAGE=runtime-shield-provider:opensandbox
       - OPENSANDBOX_PROVIDER_SERVICE_HOST=${OPENSANDBOX_PROVIDER_SERVICE_HOST:-172.17.0.1}
       - OPENSANDBOX_PROVIDER_SERVICE_IP=${OPENSANDBOX_PROVIDER_SERVICE_IP:-172.17.0.1}
-      - OPENSANDBOX_PROVIDER_KEYCLOAK_URL=${OPENSANDBOX_PROVIDER_KEYCLOAK_URL:-http://172.17.0.1:8083}
-      - OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=${OPENSANDBOX_PROVIDER_USE_SERVER_PROXY:-false}
+      - OPENSANDBOX_PROVIDER_KEYCLOAK_URL=${OPENSANDBOX_PROVIDER_KEYCLOAK_URL:-https://host.docker.internal:8443}
+      - OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=${OPENSANDBOX_PROVIDER_USE_SERVER_PROXY:-true}
       - OPENSANDBOX_WORKSPACE_VOLUME=${OPENSANDBOX_WORKSPACE_VOLUME:-runtime-shield-workspace}
       - OPENSANDBOX_DATABASE_VOLUME=${OPENSANDBOX_DATABASE_VOLUME:-runtime-shield-database}
       - OPENSANDBOX_SERVER_URL=http://opensandbox-server:8090
@@ -362,7 +360,7 @@ services:
       - SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./observability/opensandbox-server.toml:/etc/opensandbox/config.toml:ro
+      - ./opensandbox-server.demo.toml:/etc/opensandbox/config.toml:ro
       - opensandbox-data:/data
     ports:
       - "127.0.0.1:8091:8090"
@@ -445,8 +443,6 @@ services:
     ports:
       - "127.0.0.1:14318:4318"
       - "127.0.0.1:14317:4317"
-      - "172.17.0.1:4318:4318"
-      - "172.17.0.1:4317:4317"
       - "127.0.0.1:13133:13133"
     mem_limit: 256m
     cpus: 0.25

@@ -54,12 +54,12 @@ Provider sandbox settings:
 RUNTIME_SHIELD_PROVIDER_BACKEND=opensandbox
 OPENSANDBOX_PROVIDER_IMAGE=runtime-shield-provider:opensandbox
 OPENSANDBOX_PROVIDER_TIMEOUT_SECONDS=900
-OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=false
+OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=true
 OPENSANDBOX_WORKSPACE_VOLUME=runtime-shield-workspace
 OPENSANDBOX_DATABASE_VOLUME=runtime-shield-database
 ```
 
-The provider image is built by the `opensandbox-provider-image` Compose service. Locally, providers use a direct execd channel so a lifecycle-server restart does not break a running provider; production uses the authenticated server proxy. Provider environments reject client secrets and API keys at the sandbox boundary. The gateway performs JIT exchange and gives the sandbox only public JWKS configuration and the short-lived token.
+The provider image is built by the `opensandbox-provider-image` Compose service. The local Compose stack uses the authenticated server proxy with loopback-published sandbox ports for Docker Desktop compatibility; production also uses the authenticated server proxy. Provider environments reject client secrets and API keys at the sandbox boundary. The gateway performs JIT exchange and gives the sandbox only public JWKS configuration and the short-lived token.
 
 The sections below retain the detailed broker, OpenLIT and historical local-integration notes. Where they describe the old dedicated filesystem container or direct-Docker provider, treat that as the explicit legacy path, not the default.
 

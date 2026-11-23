@@ -484,6 +484,9 @@ class LegacyDockerJailer(BaseJailer):
         return super().get_popen_kwargs(cmd)
 
 
+OpenSandboxJailer = LegacyDockerJailer
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Linux bubblewrap + seccomp backend (two-stage pipeline)
 #
@@ -1942,7 +1945,11 @@ def preflight_proc_mount_supported(bwrap_path: str) -> bool:
 # Helper CLI (outer stage builds bwrap argv; inner stage applies seccomp)
 # ─────────────────────────────────────────────────────────────────────────────
 
-FORWARDED_SIGNALS = [signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM]
+FORWARDED_SIGNALS = [
+    getattr(signal, name)
+    for name in ("SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM")
+    if hasattr(signal, name)
+]
 
 
 def _sandbox_interpreter() -> str:

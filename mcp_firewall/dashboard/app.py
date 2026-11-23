@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Depends, Request, WebSocket, WebSock
 from fastapi.responses import HTMLResponse
 import secrets
 import telemetry
+from src.provider_runtime import ProviderStartupError
 
 # ── Dashboard mutating-endpoint API key ──────────────────────────────────────
 # POST/DELETE endpoints below can REGISTER AND LAUNCH MCP provider processes,
@@ -192,7 +193,6 @@ async def add_registry(payload: Dict[str, Any]):
     import telemetry
     import uuid
     import sys
-    mcp_id = payload.get("mcp_id") or f"mcp-{str(uuid.uuid4())[:8]}"
     provider_name = payload.get("provider_name")
     transport = payload.get("transport", "stdio")
     command = payload.get("command")
@@ -201,8 +201,36 @@ async def add_registry(payload: Dict[str, Any]):
     active = int(payload.get("active", 1))
 
     if not provider_name:
-        return {"status": "error", "message": "provider_name is required"}
+        raise HTTPException(status_code=422, detail="provider_name is required")
 
+    bridge = sys.modules.get('bridge') or sys.modules.get('__main__')
+    if transport == "stdio":
+        if not command:
+            raise HTTPException(status_code=422, detail="command is required for stdio providers")
+        register_provider = getattr(bridge, "register_stdio_mcp_provider", None) if bridge else None
+        if not callable(register_provider):
+            raise HTTPException(status_code=503, detail="Provider startup is unavailable")
+        try:
+            registered_id = await asyncio.to_thread(register_provider, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ProviderStartupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except Exception as exc:
+            logger.error(
+                "MCP provider registration failed for %s (%s)",
+                provider_name,
+                type(exc).__name__,
+            )
+            raise HTTPException(status_code=503, detail="Provider startup failed") from None
+        return {"status": "ok", "mcp_id": registered_id}
+
+    if transport != "sse":
+        raise HTTPException(status_code=422, detail="transport must be stdio or sse")
+    if not url:
+        raise HTTPException(status_code=422, detail="url is required for sse providers")
+
+    mcp_id = payload.get("mcp_id") or f"mcp-{str(uuid.uuid4())[:8]}"
     telemetry.register_mcp(
         mcp_id=mcp_id,
         provider_name=provider_name,
@@ -213,12 +241,11 @@ async def add_registry(payload: Dict[str, Any]):
         active=active
     )
 
-    bridge = sys.modules.get('bridge') or sys.modules.get('__main__')
     if bridge and hasattr(bridge, 'reload_tool_mappings'):
         bridge.reload_tool_mappings()
 
-    if bridge and hasattr(bridge, 'mcp_remote_clients') and hasattr(bridge, 'mcp_processes'):
-        if transport == "sse" and url:
+    if bridge and hasattr(bridge, 'mcp_remote_clients'):
+        if url:
             if provider_name in bridge.mcp_remote_clients:
                 try:
                     await bridge.mcp_remote_clients[provider_name].stop()
@@ -227,39 +254,6 @@ async def add_registry(payload: Dict[str, Any]):
             client = bridge.RemoteSseMcpClient(provider_name, url)
             bridge.mcp_remote_clients[provider_name] = client
             asyncio.create_task(client.start())
-        elif transport == "stdio" and command:
-            if provider_name in bridge.mcp_processes:
-                try:
-                    bridge.mcp_processes[provider_name].terminate()
-                except:
-                    pass
-            try:
-                base_safe_keys = {
-                    "SystemRoot", "SystemDrive", "TEMP", "TMP", "PATH", "PATHEXT", 
-                    "COMSPEC", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", 
-                    "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", 
-                    "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_IDENTIFIER", 
-                    "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ALLUSERSPROFILE", "PUBLIC", 
-                    "HOMEDRIVE", "HOMEPATH"
-                }
-                provider_env = {}
-                for k in base_safe_keys:
-                    if k in os.environ:
-                        provider_env[k] = os.environ[k]
-                spiffe_cfg = bridge.get_spiffe_config()
-                provider_env["SPIFFE_ENABLED"] = "true" if spiffe_cfg["enabled"] else "false"
-                provider_env["RUNTIME_ROLE"] = bridge.DEFAULT_ROLE
-                provider_env["PROVIDER_NAME"] = provider_name
-                proc = bridge.launch_sandboxed_node(
-                    [command] + args,
-                    cwd=bridge.PROJECT_DIR,
-                    env=provider_env,
-                    allowed_paths=[bridge.WORKSPACE_DIR],
-                    provider_name=provider_name
-                )
-                bridge.mcp_processes[provider_name] = proc
-            except Exception as e:
-                logger.error(f"Failed to start local subprocess: {e}")
 
     return {"status": "ok", "mcp_id": mcp_id}
 
@@ -273,7 +267,7 @@ async def remove_registry(mcp_id: str):
         if r.get("mcp_id") == mcp_id:
             provider_name = r.get("provider_name")
             break
-            
+
     telemetry.delete_mcp(mcp_id)
 
     bridge = sys.modules.get('bridge') or sys.modules.get('__main__')
@@ -468,7 +462,7 @@ DASHBOARD_HTML = """
         .nav-item { padding: 10px; border-radius: 8px; cursor: pointer; color: var(--text-dim); font-size: 0.85rem; transition: 0.2s; margin-bottom: 5px; }
         .nav-item:hover { background: rgba(255,255,255,0.05); color: var(--text); }
         .nav-item.active { background: rgba(255,255,255,0.08); color: var(--text); border: 1px solid var(--border); }
-        
+
         .view-section { display: none; }
         .view-section.active { display: block; }
 
@@ -483,10 +477,10 @@ DASHBOARD_HTML = """
         .risk-meter { height: 12px; background: #333; border-radius: 6px; margin: 20px 0; overflow: hidden; }
         .risk-bar { height: 100%; width: 0%; background: var(--green); transition: 0.5s cubic-bezier(0.4, 0, 0.2, 1); }
         .risk-status { font-size: 2rem; font-weight: 700; color: var(--green); margin-bottom: 10px; }
-        
+
         .violation-list { font-size: 0.8rem; line-height: 1.8; color: var(--text-dim); margin-top: 20px; border-top: 1px solid var(--border); padding-top: 15px; }
         .violation-list b { color: #fff; }
-        
+
         /* Identity Mesh */
         .mesh-list { padding: 0 40px; }
         .mesh-item { background: var(--sidebar-bg); border: 1px solid var(--border); margin-bottom: 10px; border-radius: 10px; padding: 15px 20px; display: flex; align-items: center; justify-content: space-between; }
@@ -494,7 +488,7 @@ DASHBOARD_HTML = """
 
         /* Main Content Area */
         .main { flex-grow: 1; display: flex; flex-direction: column; overflow-y: auto; }
-        
+
         .alert-banner { background: #3a2a16; border: 1px solid #634a26; margin: 20px 40px; padding: 15px 25px; border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 15px; display: none; }
         .alert-text { font-size: 0.85rem; color: #f59e0b; flex-grow: 1; }
         .alert-btn { background: #fff; color: #000; border: none; padding: 6px 15px; border-radius: 8px; font-size: 0.8rem; font-weight: 600; cursor: pointer; }
@@ -514,7 +508,7 @@ DASHBOARD_HTML = """
         .table { width: 100%; border-collapse: collapse; }
         .th { text-align: left; padding: 12px 25px; font-size: 0.65rem; color: var(--text-dim); border-bottom: 1px solid var(--border); text-transform: uppercase; }
         .td { padding: 15px 25px; font-size: 0.85rem; border-bottom: 1px solid var(--border); }
-        
+
         .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 12px; }
         .tag { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; }
     </style>
@@ -747,7 +741,7 @@ DASHBOARD_HTML = """
             <div style="margin: 0 40px 20px; display: flex; justify-content: flex-end;">
                 <button class="alert-btn" style="background: var(--accent); color: white;" onclick="openAddMcpModal()">+ Register MCP Server</button>
             </div>
-            
+
             <div class="mesh-list" id="registry-list-body">
                 <!-- Dynamically populated registry entries -->
             </div>
@@ -1008,14 +1002,14 @@ DASHBOARD_HTML = """
 
         function updateChartData(events) {
             if (!riskChart) return;
-            
+
             const points = [];
             const labels = [];
             let runningInfractions = 0;
-            
+
             const history = [...events].reverse();
             const step = Math.max(1, Math.floor(history.length / 10));
-            
+
             history.forEach((e, idx) => {
                 if (e.action === 'deny' || e.action === 'block') runningInfractions++;
                 if (idx % step === 0 || idx === history.length - 1) {
@@ -1055,7 +1049,7 @@ DASHBOARD_HTML = """
             const view = el.getAttribute('data-view');
             document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
             el.classList.add('active');
-            
+
             document.querySelectorAll('.view-section').forEach(s => s.classList.remove('active'));
             document.getElementById('view-' + view).classList.add('active');
             document.getElementById('view-title').innerText = el.innerText;
@@ -1087,7 +1081,7 @@ DASHBOARD_HTML = """
             mcps.forEach(m => {
                 const item = document.createElement('div');
                 item.className = 'mesh-item';
-                
+
                 const isSse = m.transport === 'sse';
                 const tagColor = isSse ? 'var(--blue)' : 'var(--green)';
                 const tagText = isSse ? 'Remote Network (SSE)' : 'Local Sandboxed (stdio)';
@@ -1160,7 +1154,7 @@ DASHBOARD_HTML = """
             const url = document.getElementById('mcp-url').value;
             const command = document.getElementById('mcp-command').value;
             const argsRaw = document.getElementById('mcp-args').value;
-            
+
             const payload = {
                 provider_name: provider_name,
                 transport: transport,
@@ -1198,10 +1192,10 @@ DASHBOARD_HTML = """
             const bar = document.getElementById('risk-bar-fill');
             const status = document.getElementById('risk-status-text');
             const scoreVal = document.getElementById('risk-score-val');
-            
+
             scoreVal.innerText = riskScore;
             bar.style.width = riskScore + '%';
-            
+
             if (riskScore > 80) {
                 bar.style.background = 'var(--red)';
                 status.innerText = 'UNDER ATTACK';
@@ -1223,14 +1217,14 @@ DASHBOARD_HTML = """
             document.getElementById('val-denied').innerText = stats.denied || 0;
             document.getElementById('val-redacted').innerText = stats.redacted || 0;
             document.getElementById('risk-infractions').innerText = stats.denied || 0;
-            
+
             // Re-calculate drift and patterns for the UI based on stats if available
             updateRiskUI();
         }
 
         function calculateMetrics(events, serverStats) {
             const localStats = { total: events.length, allowed: 0, denied: 0, redacted: 0 };
-            
+
             events.forEach(e => {
                 const act = (e.action || 'allow').toLowerCase();
                 if (act === 'allow') localStats.allowed++;
@@ -1240,21 +1234,21 @@ DASHBOARD_HTML = """
 
             // If serverStats has data, use it for the big numbers. Otherwise fallback to local.
             const displayStats = (serverStats && serverStats.total > 0) ? serverStats : localStats;
-            
+
             document.getElementById('val-total').innerText = displayStats.total;
             document.getElementById('val-allowed').innerText = displayStats.allowed;
             document.getElementById('val-denied').innerText = displayStats.denied;
             document.getElementById('val-redacted').innerText = displayStats.redacted;
             document.getElementById('risk-infractions').innerText = displayStats.denied;
-            
+
             // DYNAMIC IDENTITY DRIFT: Calculate based on unique identities detected
             const uniqueIdentities = new Set(events.map(e => e.identity || 'unknown')).size;
             const driftBase = Math.min(15, (uniqueIdentities / Math.max(1, events.length)) * 100);
             const driftJitter = (Math.random() * 0.4) - 0.2; // Add realistic fluctuation
             const finalDrift = Math.max(0, (driftBase + driftJitter)).toFixed(1);
-            
+
             document.getElementById('risk-drift').innerText = finalDrift + '%';
-            
+
             // Extract categories for "Suspicious Patterns" (Only count DENY/BLOCK events with AI Category 'S')
             const patterns = events.filter(e => {
                 const act = (e.action || '').toLowerCase();
@@ -1346,7 +1340,7 @@ DASHBOARD_HTML = """
             const tbody = document.getElementById('policy-feed-body');
             if (!tbody) return;
             tbody.innerHTML = '';
-            
+
             if (!events || events.length === 0) {
                 tbody.innerHTML = '<tr><td class="td" colspan="6" style="color: var(--text-dim); text-align: center; padding: 20px;">No policy events recorded yet.</td></tr>';
                 return;
@@ -1396,7 +1390,7 @@ DASHBOARD_HTML = """
             const act = (e.action || 'allow').toLowerCase();
             const date = new Date(e.timestamp * 1000);
             const timeStr = date.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false});
-            
+
             let dotColor = '#fff';
             if (e.engine === '(audit-agent)') dotColor = '#f87171';
             if (e.engine === '(response)' || act === 'redact') dotColor = '#fbbf24';
@@ -1436,25 +1430,25 @@ DASHBOARD_HTML = """
                 if (p.type === 'init') {
                     feed.innerHTML = '';
                     currentEvents = p.events || [];
-                    
+
                     // Unified Update Path: Always calculate and update UI
                     calculateMetrics(currentEvents, p.stats);
-                    
+
                     if (p.uptime) startTime = Date.now() - (p.uptime * 1000);
                     currentEvents.forEach(e => feed.appendChild(createRow(e)));
                 } else if (p.type === 'event') {
                     currentEvents.unshift(p.data);
                     if (currentEvents.length > 100) currentEvents.pop();
-                    
+
                     // Unified Update Path: Always calculate and update UI
                     calculateMetrics(currentEvents, p.current_stats);
-                    
+
                     feed.prepend(createRow(p.data));
                     if (feed.children.length > 100) feed.removeChild(feed.lastChild);
                 }
             };
             ws.onclose = () => { alertBox.style.display = 'flex'; setTimeout(connect, 2000); };
-            
+
             setInterval(() => {
                 const diff = Math.floor((Date.now() - startTime) / 1000);
                 document.getElementById('val-uptime').innerText = `${Math.floor(diff/60)}m ${diff%60}s`;

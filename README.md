@@ -311,12 +311,12 @@ OPENSANDBOX_PROVIDER_IMAGE=runtime-shield-provider:opensandbox
 OPENSANDBOX_SERVER_URL=http://opensandbox-server:8090
 OPENSANDBOX_SERVER_API_KEY=<secret>
 OPENSANDBOX_PROVIDER_TIMEOUT_SECONDS=900
-OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=false
+OPENSANDBOX_PROVIDER_USE_SERVER_PROXY=true
 OPENSANDBOX_WORKSPACE_VOLUME=runtime-shield-workspace
 OPENSANDBOX_DATABASE_VOLUME=runtime-shield-database
 ```
 
-Provider sandboxes are created with a 900-second TTL and renewed automatically while the provider runs. Repository-read sandboxes use the shorter TTL in their profile.
+The local Compose stack uses the authenticated server proxy with loopback-published sandbox ports for Docker Desktop compatibility. Provider sandboxes are created with a 900-second TTL and renewed automatically while the provider runs. Repository-read sandboxes use the shorter TTL in their profile.
 
 Set `RUNTIME_SHIELD_PROVIDER_BACKEND=legacy` only for explicit air-gapped development. It enables the old local tiers and the old filesystem container, and it is never selected automatically when OpenSandbox is unavailable.
 

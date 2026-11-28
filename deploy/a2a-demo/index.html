@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Runtime Shield A2A Security Lab</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #0b1218;
+      color: #e5edf3;
+      font-synthesis: none;
+      --panel: #121e27;
+      --panel-raised: #182833;
+      --line: #2b3c48;
+      --muted: #9db0bc;
+      --cyan: #66c5e8;
+      --green: #67d5a5;
+      --red: #ff8c83;
+      --amber: #f3c26c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; }
+    main { max-width: 1280px; margin: 0 auto; padding: 30px 22px 56px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { margin-bottom: 8px; font-size: clamp(1.8rem, 3vw, 2.55rem); letter-spacing: -.025em; }
+    h2 { margin-bottom: 6px; font-size: 1.08rem; }
+    h3 { margin-bottom: 8px; font-size: 1rem; }
+    p { color: #b8c7d0; line-height: 1.5; }
+    code { color: #c5eaff; overflow-wrap: anywhere; font: .85em ui-monospace, Consolas, monospace; }
+    header { border-bottom: 1px solid var(--line); margin-bottom: 20px; padding-bottom: 18px; }
+    .eyebrow, .section-kicker { color: var(--cyan); font-size: .72rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    .eyebrow { margin-bottom: 8px; }
+    .subtitle { max-width: 780px; margin-bottom: 0; }
+    .banner {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+      border: 1px solid #6c552d; border-radius: 8px; background: #251f14;
+      color: #f7d894; margin: 18px 0; padding: 11px 14px; font-size: .88rem;
+    }
+    .banner strong { letter-spacing: .04em; }
+    .flow { display: flex; flex-wrap: wrap; gap: 7px; color: var(--muted); font-size: .82rem; }
+    .flow span { border: 1px solid var(--line); border-radius: 999px; padding: 5px 9px; }
+    .section-heading { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin: 26px 0 12px; }
+    .section-heading p { margin-bottom: 0; font-size: .84rem; }
+    .scenario-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .panel, .scenario-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+    .scenario-card { display: flex; flex-direction: column; min-width: 0; padding: 16px; }
+    .scenario-card:hover { border-color: #426174; }
+    .scenario-card p { margin-bottom: 12px; font-size: .88rem; }
+    .scenario-card dl { display: grid; gap: 9px; margin: 4px 0 16px; }
+    .scenario-card dt, .field dt { color: var(--muted); font-size: .73rem; font-weight: 700; letter-spacing: .045em; text-transform: uppercase; }
+    .scenario-card dd, .field dd { margin: 3px 0 0; line-height: 1.4; overflow-wrap: anywhere; }
+    .scenario-card button { margin-top: auto; }
+    button {
+      border: 1px solid transparent; border-radius: 6px; background: #56b5d8; color: #07151c;
+      padding: 9px 12px; font: inherit; font-size: .88rem; font-weight: 750; cursor: pointer;
+    }
+    button:hover { background: #83d2ef; }
+    button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    button.secondary { border-color: #536774; background: #263a46; color: #e6f0f5; }
+    button.secondary:hover { background: #354e5c; }
+    button.deny { border-color: #794944; background: #4a2928; color: #ffc3bc; }
+    button.deny:hover { background: #653531; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); gap: 14px; margin-top: 16px; }
+    .panel { min-width: 0; padding: 18px; }
+    .panel-heading { display: flex; justify-content: space-between; align-items: start; gap: 12px; margin-bottom: 14px; }
+    .panel-heading p { margin-bottom: 0; font-size: .82rem; }
+    .badge { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; padding: 4px 9px; color: var(--muted); font-size: .72rem; font-weight: 750; white-space: nowrap; }
+    .badge.allow { border-color: #27694d; background: #102a20; color: var(--green); }
+    .badge.deny { border-color: #75413d; background: #301c1b; color: var(--red); }
+    .badge.hitl_required, .badge.pending { border-color: #765d2b; background: #302714; color: var(--amber); }
+    .badge.approved { border-color: #27694d; background: #102a20; color: var(--green); }
+    .badge.denied { border-color: #75413d; background: #301c1b; color: var(--red); }
+    .decision-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .field { min-width: 0; border: 1px solid #263943; border-radius: 7px; background: #0e1920; padding: 11px; }
+    .field.wide { grid-column: 1 / -1; }
+    .field dd { font-size: .88rem; }
+    .empty-state { border: 1px dashed #3b505d; border-radius: 8px; color: var(--muted); padding: 18px; font-size: .9rem; }
+    .approval-box { border: 1px solid #765d2b; border-radius: 8px; background: #251f14; margin-top: 14px; padding: 13px; }
+    .approval-box p { margin: 0 0 10px; color: #f3d695; font-size: .86rem; }
+    .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .error { border-color: #75413d; background: #301c1b; color: #ffc3bc; }
+    .audit-panel { margin-top: 14px; }
+    .event-list { display: grid; gap: 8px; }
+    .event-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) minmax(120px, .8fr); gap: 10px; align-items: start; border-top: 1px solid #263943; padding: 10px 0; }
+    .event-row:first-child { border-top: 0; }
+    .event-stage { color: var(--cyan); font-size: .78rem; font-weight: 750; }
+    .event-detail { min-width: 0; font-size: .82rem; line-height: 1.4; overflow-wrap: anywhere; }
+    .event-time { color: var(--muted); font-size: .74rem; text-align: right; }
+    .trace-line { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; color: var(--muted); font-size: .76rem; overflow-wrap: anywhere; }
+    .small-note { margin: 12px 0 0; color: var(--muted); font-size: .76rem; }
+    .error-text { color: var(--red); }
+    @media (max-width: 900px) { .scenario-grid { grid-template-columns: 1fr; } .workspace { grid-template-columns: 1fr; } }
+    @media (max-width: 560px) { main { padding: 22px 14px 40px; } .decision-fields { grid-template-columns: 1fr; } .field.wide { grid-column: auto; } .event-row { grid-template-columns: 1fr; gap: 4px; } .event-time { text-align: left; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Runtime Shield / A2A Security Lab</p>
+      <h1>Agent-to-Agent authorization</h1>
+      <p class="subtitle">See how an authenticated agent delegation is evaluated, reviewed when sensitive, and checked again at a separate mock tool boundary.</p>
+      <div class="banner"><strong>ISOLATED TEST DEMO</strong><span>Synthetic identities and case data. No real tools, containment actions, or production services.</span></div>
+      <div class="flow" aria-label="Security flow">
+        <span>Authenticated identity</span><span>Delegation</span><span>Local OPA policy</span>
+        <span>Human review when required</span><span>Independent tool gate</span><span>Redacted audit</span>
+      </div>
+    </header>
+
+    <section aria-labelledby="scenarios-heading">
+      <div class="section-heading">
+        <div><p class="section-kicker">Rehearsal</p><h2 id="scenarios-heading">Synthetic SOC scenarios</h2></div>
+        <p>Identity and request details are fixed server-side.</p>
+      </div>
+      <div id="scenarios" class="scenario-grid" aria-live="polite">Loading scenarios…</div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="decision-heading">
+        <div class="panel-heading">
+          <div><p class="section-kicker">Enforcement result</p><h2 id="decision-heading">Latest request</h2></div>
+          <span id="decision-badge" class="badge">Awaiting scenario</span>
+        </div>
+        <div id="decision-fields" class="empty-state" aria-live="polite">Choose a scenario to evaluate its delegation with the isolated OPA service.</div>
+        <div id="approval"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="evidence-heading">
+        <div class="panel-heading">
+          <div><p class="section-kicker">Correlated evidence</p><h2 id="evidence-heading">Audit and telemetry</h2></div>
+          <button id="refresh" class="secondary" type="button">Refresh</button>
+        </div>
+        <div id="event-list" class="event-list" aria-live="polite">
+          <p class="empty-state">No events loaded.</p>
+        </div>
+        <p id="trace-line" class="trace-line">Request and trace IDs appear after a scenario runs.</p>
+        <p class="small-note">In-memory, redacted demo events. Identity and resource references are pseudonymized; credentials and case contents are not shown.</p>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const state = {
+      scenarios: [],
+      events: [],
+      activeScenario: null,
+      outcome: null,
+      approvalDecision: null,
+      busy: false
+    };
+    const scenarioRoot = document.getElementById("scenarios");
+    const decisionFields = document.getElementById("decision-fields");
+    const decisionBadge = document.getElementById("decision-badge");
+    const approvalRoot = document.getElementById("approval");
+    const eventList = document.getElementById("event-list");
+    const traceLine = document.getElementById("trace-line");
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) }
+      });
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new Error(`The demo returned an invalid response (HTTP ${response.status}).`);
+      }
+      if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+      return payload;
+    }
+
+    function newest(events) {
+      return [...events].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    }
+
+    function badgeClass(value) {
+      return String(value || "").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    }
+
+    function addField(label, value, wide = false) {
+      const item = document.createElement("div");
+      item.className = `field${wide ? " wide" : ""}`;
+      const title = document.createElement("dt");
+      title.textContent = label;
+      const content = document.createElement("dd");
+      content.textContent = value || "Not available";
+      item.append(title, content);
+      return item;
+    }
+
+    function syntheticOutcome(outcome) {
+      if (state.approvalDecision?.status === "DENIED") {
+        return "Blocked after simulated human denial; the tool boundary was not called.";
+      }
+      if (outcome.status === "DENY") return "Denied by policy; no tool operation was attempted.";
+      if (outcome.status === "HITL_REQUIRED") return "Pending human review; no tool operation has run.";
+      if (outcome.execution_succeeded && state.activeScenario?.action === "soc.case.summary.read") {
+        return "Synthetic case-summary operation reported success. No live case data was accessed.";
+      }
+      if (outcome.execution_succeeded && state.activeScenario?.action === "soc.host.isolate") {
+        return "Synthetic isolation simulation reported success. No host was isolated.";
+      }
+      return "No synthetic operation completed.";
+    }
+
+    function renderDecision() {
+      const outcome = state.outcome;
+      const scenario = state.activeScenario;
+      if (!outcome || !scenario) return;
+
+      const requestId = outcome.request_id;
+      const related = state.events.filter(event => event.request_id === requestId);
+      const policyEvent = newest(related.filter(event => event.event === "a2a.authorization"))[0];
+      const telemetry = related.filter(event => event.event === "a2a.security");
+      const latestHitl = newest(telemetry.filter(event => event.stage === "hitl"))[0];
+      const boundary = newest(telemetry.filter(event => event.stage === "tool_boundary"))[0];
+      const traceEvent = telemetry.find(event => event.trace_id);
+      const policyLabel = policyEvent
+        ? `${policyEvent.decision} · ${policyEvent.policy_id}`
+        : "Awaiting OPA audit evidence";
+      const hitlLabel = state.approvalDecision?.status
+        ? `${state.approvalDecision.status}${latestHitl?.hitl_status ? ` · ${latestHitl.hitl_status}` : ""}`
+        : latestHitl?.hitl_status || (outcome.status === "HITL_REQUIRED" ? "PENDING" : "Not required");
+      const boundaryLabel = boundary?.tool_boundary_decision || "Not invoked";
+
+      decisionBadge.className = `badge ${badgeClass(policyEvent?.decision || outcome.status)}`;
+      decisionBadge.textContent = policyEvent?.decision || outcome.status;
+      decisionFields.className = "decision-fields";
+      decisionFields.replaceChildren(
+        addField("Initiating agent", scenario.source_agent_id),
+        addField("Target agent", scenario.target_agent_id),
+        addField("Delegated permission / action", scenario.action),
+        addField("Resource", scenario.resource, true),
+        addField("A2A policy decision", policyLabel, true),
+        addField("HITL status", hitlLabel),
+        addField("Independent tool boundary", boundaryLabel),
+        addField("Final synthetic outcome", syntheticOutcome(outcome), true)
+      );
+      traceLine.textContent = `Request ${requestId || "unavailable"} · Trace ${traceEvent?.trace_id || "pending"}`;
+      renderEvents();
+    }
+
+    function renderEvents() {
+      const requestId = state.outcome?.request_id;
+      const relevant = state.events.filter(event =>
+        event.event === "a2a.authorization" || event.event === "a2a.security"
+      ).filter(event => !requestId || event.request_id === requestId);
+      const rows = newest(relevant).slice(0, 8);
+      eventList.replaceChildren();
+      if (!rows.length) {
+        const empty = document.createElement("p");
+        empty.className = "empty-state";
+        empty.textContent = state.events.length
+          ? "No correlated events for this request yet."
+          : "No events recorded yet.";
+        eventList.append(empty);
+        return;
+      }
+      for (const event of rows) {
+        const row = document.createElement("div");
+        row.className = "event-row";
+        const stage = document.createElement("div");
+        stage.className = "event-stage";
+        stage.textContent = event.event === "a2a.authorization" ? "OPA policy" : event.stage;
+        const detail = document.createElement("div");
+        detail.className = "event-detail";
+        if (event.event === "a2a.authorization") {
+          detail.textContent = `${event.decision} · ${event.policy_id} · ${event.reason_code}`;
+        } else {
+          const parts = [event.a2a_policy_decision, event.hitl_status, event.final_execution_outcome];
+          if (event.tool_boundary_decision) parts.push(`tool ${event.tool_boundary_decision}`);
+          detail.textContent = parts.filter(Boolean).join(" · ");
+        }
+        const time = document.createElement("div");
+        time.className = "event-time";
+        time.textContent = event.timestamp ? new Date(event.timestamp).toLocaleTimeString() : "";
+        row.append(stage, detail, time);
+        eventList.append(row);
+      }
+    }
+
+    function renderApproval(outcome) {
+      approvalRoot.replaceChildren();
+      if (outcome.status !== "HITL_REQUIRED" || !outcome.approval_id || state.approvalDecision) return;
+      const box = document.createElement("div");
+      box.className = "approval-box";
+      const note = document.createElement("p");
+      note.textContent = "Human review required. These controls use a test-only reviewer; no operation runs until policy reauthorization and the independent mock tool gate pass.";
+      const actions = document.createElement("div");
+      actions.className = "approval-actions";
+      const approve = document.createElement("button");
+      approve.textContent = "Simulate human approval";
+      approve.disabled = state.busy;
+      const deny = document.createElement("button");
+      deny.textContent = "Simulate human denial";
+      deny.className = "deny";
+      deny.disabled = state.busy;
+      approve.addEventListener("click", () => decide(outcome.approval_id, "approve"));
+      deny.addEventListener("click", () => decide(outcome.approval_id, "deny"));
+      actions.append(approve, deny);
+      box.append(note, actions);
+      approvalRoot.append(box);
+    }
+
+    async function refreshEvents() {
+      try {
+        const payload = await api("/api/demo/events");
+        state.events = payload.events;
+        renderEvents();
+        renderDecision();
+      } catch (error) {
+        eventList.replaceChildren();
+        const message = document.createElement("p");
+        message.className = "empty-state error";
+        message.textContent = error.message;
+        eventList.append(message);
+      }
+    }
+
+    async function runScenario(scenario) {
+      if (state.busy) return;
+      state.busy = true;
+      state.activeScenario = scenario;
+      state.outcome = null;
+      state.approvalDecision = null;
+      approvalRoot.replaceChildren();
+      decisionFields.className = "empty-state";
+      decisionFields.textContent = "Evaluating delegation with isolated OPA and the mock enforcement adapter…";
+      decisionBadge.className = "badge";
+      decisionBadge.textContent = "Evaluating";
+      try {
+        state.outcome = await api(`/api/demo/scenarios/${encodeURIComponent(scenario.id)}/run`, {
+          method: "POST"
+        });
+        await refreshEvents();
+        renderApproval(state.outcome);
+      } catch (error) {
+        decisionFields.className = "empty-state error";
+        decisionFields.textContent = error.message;
+      } finally {
+        state.busy = false;
+        renderApproval(state.outcome || {});
+      }
+    }
+
+    async function decide(approvalId, action) {
+      if (state.busy) return;
+      state.busy = true;
+      renderApproval(state.outcome);
+      try {
+        state.approvalDecision = await api(`/api/demo/approvals/${encodeURIComponent(approvalId)}/decision`, {
+          method: "POST",
+          body: JSON.stringify({ action })
+        });
+        if (action === "approve" && state.approvalDecision.status === "APPROVED") {
+          state.outcome = await api(`/api/demo/approvals/${encodeURIComponent(approvalId)}/resume`, {
+            method: "POST"
+          });
+        }
+        await refreshEvents();
+        renderApproval(state.outcome);
+      } catch (error) {
+        decisionFields.className = "empty-state error";
+        decisionFields.textContent = error.message;
+      } finally {
+        state.busy = false;
+        renderApproval(state.outcome || {});
+      }
+    }
+
+    async function loadScenarios() {
+      try {
+        const payload = await api("/api/demo/scenarios");
+        state.scenarios = payload.scenarios;
+        scenarioRoot.replaceChildren();
+        for (const scenario of state.scenarios) {
+          const card = document.createElement("article");
+          card.className = "scenario-card";
+          const title = document.createElement("h3");
+          title.textContent = scenario.name;
+          const description = document.createElement("p");
+          description.textContent = "Server-defined synthetic delegation; decisions come from the mounted A2A policy.";
+          const details = document.createElement("dl");
+          const fields = [
+            ["Source agent", scenario.source_agent_id],
+            ["Target agent", scenario.target_agent_id],
+            ["Delegated permission / action", scenario.action],
+            ["Resource", scenario.resource]
+          ];
+          for (const [label, value] of fields) {
+            const term = document.createElement("dt");
+            term.textContent = label;
+            const definition = document.createElement("dd");
+            const code = document.createElement("code");
+            code.textContent = value;
+            definition.append(code);
+            details.append(term, definition);
+          }
+          const button = document.createElement("button");
+          button.textContent = "Evaluate delegation";
+          button.disabled = state.busy;
+          button.addEventListener("click", () => runScenario(scenario));
+          card.append(title, description, details, button);
+          scenarioRoot.append(card);
+        }
+      } catch (error) {
+        scenarioRoot.textContent = error.message;
+      }
+    }
+
+    document.getElementById("refresh").addEventListener("click", refreshEvents);
+    loadScenarios();
+    refreshEvents();
+  </script>
+</body>
+</html>

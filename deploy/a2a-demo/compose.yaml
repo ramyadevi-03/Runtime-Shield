@@ -1,0 +1,103 @@
+name: runtime-shield-a2a-dev
+
+services:
+  opa:
+    image: openpolicyagent/opa:1.23.0
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - --log-level=error
+      - /policy/a2a_security.rego
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    volumes:
+      - type: bind
+        source: ../../rules/a2a_security.rego
+        target: /policy/a2a_security.rego
+        read_only: true
+    networks:
+      - isolated
+    healthcheck:
+      test:
+        - CMD
+        - /opa
+        - eval
+        - --data
+        - /policy/a2a_security.rego
+        - data.runtime_shield.a2a.authz.expected_audience == "runtime-shield-a2a"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: "no"
+
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    environment:
+      A2A_SCENARIO_FILE: /opt/runtime/tests/a2a/fixtures/soc_scenarios.json
+    volumes:
+      - type: bind
+        source: ../../src/a2a
+        target: /opt/runtime/src/a2a
+        read_only: true
+      - type: bind
+        source: ../../rules/a2a_security.rego
+        target: /opt/runtime/rules/a2a_security.rego
+        read_only: true
+      - type: bind
+        source: ../../tests/a2a/fixtures/soc_scenarios.json
+        target: /opt/runtime/tests/a2a/fixtures/soc_scenarios.json
+        read_only: true
+      - type: bind
+        source: ./app.py
+        target: /opt/demo/app.py
+        read_only: true
+      - type: bind
+        source: ./index.html
+        target: /opt/demo/index.html
+        read_only: true
+    ports:
+      - "127.0.0.1:8765:8000"
+    depends_on:
+      opa:
+        condition: service_healthy
+    networks:
+      - isolated
+      - browser-access
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    restart: "no"
+
+networks:
+  isolated:
+    name: runtime-shield-a2a-dev-isolated
+    driver: bridge
+    internal: true
+  browser-access:
+    name: runtime-shield-a2a-dev-browser-access
+    driver: bridge

@@ -63,6 +63,31 @@ offline OPA evaluation, identity and HITL use synthetic fixtures, and execution
 continues only through the constrained synthetic mock boundary. No live
 Gateway, provider, credential, or host action is involved.
 
+## Optional loopback Gateway HTTP executor
+
+`GatewayHttpToolExecutor` is an explicit, non-synthetic executor that can be
+injected into `build_development_flow` with fixed `sandbox.read_repository`
+mappings. It sends the existing JSON-RPC contract to `/v1/tool/execute` on a
+numeric loopback HTTP address only. The default development flow still uses
+`SyntheticSocExecutor`; mixing synthetic mappings with the HTTP executor is
+rejected.
+
+The evaluator must explicitly allow `sandbox.read_repository`, and the A2A
+delegation must map to the Gateway-authorized target. Gateway policy evaluates
+the target agent identity; the A2A policy continues to evaluate the delegated
+source identity. The checked-in Gateway rule is bound to the `llm-agent`
+identity, `repository:read`, and the fixed `runtime-shield/demo` repository;
+its risk score requires an independent Gateway HITL approval.
+
+No Keycloak/SPIFFE credential provider is supplied by this development flow.
+The adapter requires an injected provider that verifies the Keycloak token,
+issuer, audience, expiry, user subject, and target-bound SVID. Missing or
+mismatched credentials fail closed, and the Gateway verifies the credentials
+again. The isolated HTTP tests use fixture credentials and a local test server;
+they do not verify Keycloak authentication or OpenSandbox execution. Live
+sandbox execution remains unverified until the legitimate provider and
+OpenSandbox configuration are available.
+
 ## Integration boundary
 
 - `rules/runtime_shield.rego` and `rules/runtime_shield_data.json` supply the

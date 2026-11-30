@@ -6,7 +6,7 @@ import asyncio
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -51,6 +51,8 @@ _SYNTHETIC_TOOLS = frozenset(
         "a2a.test.gateway_denied",
     }
 )
+_READ_ONLY_GATEWAY_TOOLS = frozenset({"sandbox.read_repository"})
+_SAFE_REPOSITORY_ARGUMENTS = {"repository": "runtime-shield/demo"}
 
 
 class GatewayPolicyEngineAdapter:
@@ -78,9 +80,25 @@ class A2AGatewayPolicyRiskEvaluator:
         gateway_path: GatewayPolicyRiskPath,
         *,
         persistent_state: PersistentDevelopmentState | None = None,
+        allowed_tool_names: Iterable[str] | None = None,
     ) -> None:
+        allowed = (
+            _SYNTHETIC_TOOLS
+            if allowed_tool_names is None
+            else frozenset(allowed_tool_names)
+        )
+        if (
+            not allowed
+            or any(
+                not isinstance(name, str)
+                or name not in _SYNTHETIC_TOOLS | _READ_ONLY_GATEWAY_TOOLS
+                for name in allowed
+            )
+        ):
+            raise ValueError("Gateway A2A tool allowlist is invalid")
         self._gateway_path = gateway_path
         self._persistent_state = persistent_state
+        self._allowed_tool_names = allowed
         self._state_lock = threading.Lock()
         self._pending_decisions: dict[
             tuple[str, str], GatewayPolicyRiskDecision
@@ -104,17 +122,26 @@ class A2AGatewayPolicyRiskEvaluator:
                 "Gateway tool mapping is invalid"
             ) from exc
         if (
-            tool_name not in _SYNTHETIC_TOOLS
+            tool_name not in self._allowed_tool_names
             or tool_name != request.tool_name
             or normalized_args != dict(request.arguments)
+            or (
+                tool_name == "sandbox.read_repository"
+                and normalized_args != _SAFE_REPOSITORY_ARGUMENTS
+            )
         ):
             raise GatewayPolicyEvaluationError(
-                "tool is outside the synthetic Gateway development allowlist"
+                "tool is outside the configured Gateway development allowlist"
             )
 
+        gateway_agent_identity = (
+            request.target_agent_id
+            if tool_name in _READ_ONLY_GATEWAY_TOOLS
+            else request.workload_identity
+        )
         try:
             risk_score = self._gateway_path.current_risk_score(
-                request.workload_identity
+                gateway_agent_identity
             )
         except GatewayEnforcementError as exc:
             raise GatewayRiskEvaluationError(
@@ -131,15 +158,19 @@ class A2AGatewayPolicyRiskEvaluator:
                 "scopes": sorted(request.delegated_scopes),
             },
             "workload": {
-                "spiffe_id": request.workload_identity,
-                "id": request.workload_identity,
+                "spiffe_id": gateway_agent_identity,
+                "id": gateway_agent_identity,
             },
             "agent": {
-                "id": request.workload_identity,
+                "id": gateway_agent_identity,
                 "risk_score": risk_score,
             },
             "mcp": {
-                "server": "a2a-development-synthetic",
+                "server": (
+                    "a2a-development-synthetic"
+                    if tool_name in _SYNTHETIC_TOOLS
+                    else "runtime-shield-a2a"
+                ),
                 "tool": tool_name,
                 "action": "call",
             },
@@ -156,7 +187,7 @@ class A2AGatewayPolicyRiskEvaluator:
                 self._gateway_path.authorize,
                 user_id=request.initiating_user_id,
                 user_role="user",
-                agent_id=request.workload_identity,
+                agent_id=gateway_agent_identity,
                 tool_name=tool_name,
                 tool_args=policy_args,
                 policy_input=policy_input,
@@ -220,6 +251,7 @@ class A2AGatewayPolicyRiskEvaluator:
                 ) from exc
             if (
                 previous is None
+                or previous.status is not DecisionStatus.HITL_REQUIRED
                 or not gateway_reauthorization_is_safe(previous, decision)
             ):
                 return GatewayPolicyRiskDecision(

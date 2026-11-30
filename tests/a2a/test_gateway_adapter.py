@@ -550,6 +550,44 @@ def test_changed_gateway_risk_after_approval_blocks_execution(
     assert executor.requests == []
 
 
+def test_cleared_gateway_quarantine_after_approval_blocks_execution(
+    scenarios, test_now, opa_evaluator
+):
+    scenario = scenarios["scenario_a_allow"]
+    gateway, policy_risk, executor = build_gateway(
+        scenario,
+        test_now,
+        [
+            gateway_decision(
+                scenario, DecisionStatus.HITL_REQUIRED, quarantine=True
+            ),
+            gateway_decision(scenario, quarantine=False),
+        ],
+    )
+    workflow = build_approval_workflow(test_now)
+    adapter, _ = build_adapter(
+        scenario,
+        test_now,
+        opa_evaluator,
+        gateway,
+        approval_workflow=workflow,
+        clock=FixedClock(test_now),
+    )
+    payload = make_request(scenario, test_now)
+    pending = invoke(adapter, payload)
+
+    assert pending.status is DecisionStatus.HITL_REQUIRED
+    assert executor.requests == []
+    approve(workflow, pending.approval_id)
+
+    outcome = asyncio.run(adapter.resume(TEST_TOKEN, payload, pending.approval_id))
+
+    assert outcome.status is DecisionStatus.DENY
+    assert outcome.reason_code == "gateway_reauthorization_changed"
+    assert len(policy_risk.requests) == 2
+    assert executor.requests == []
+
+
 def test_gateway_permission_expansion_is_blocked_before_execution(
     scenarios, test_now, opa_evaluator
 ):

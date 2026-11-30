@@ -49,13 +49,13 @@ def gateway_reauthorization_is_safe(
         and current.risk_delta <= previous.risk_delta
         and risk_rank[current.risk_classification]
         <= risk_rank[previous.risk_classification]
-        and (previous.quarantine or not current.quarantine)
+        and previous.quarantine == current.quarantine
     )
 
 
 @dataclass(frozen=True)
 class GatewayPolicyRiskDecision:
-    """Mocked Gateway policy and risk result; never returned by a live Gateway."""
+    """Gateway policy and risk result used by the A2A tool boundary."""
 
     status: DecisionStatus
     reason_code: str
@@ -94,12 +94,26 @@ class GatewayPolicyRiskEvaluator(Protocol):
     async def evaluate(
         self, request: ConstrainedToolRequest
     ) -> GatewayPolicyRiskDecision:
-        """Return a fresh mocked policy/risk result for this exact operation."""
+        """Return a fresh policy/risk result for this exact operation."""
 
 
-class SyntheticOperationExecutor(Protocol):
+class GatewayOperationExecutor(Protocol):
     async def execute(self, request: ConstrainedToolRequest) -> bool:
-        """Perform only the synthetic operation represented by the mapped request."""
+        """Execute the operation represented by the constrained request."""
+
+
+class SyntheticOperationExecutor(GatewayOperationExecutor, Protocol):
+    """Compatibility protocol for the existing synthetic executor."""
+
+
+class GatewayExecutionNotStarted(RuntimeError):
+    """A definitive pre-execution failure safe to report as not dispatched."""
+
+    def __init__(self, reason_code: str) -> None:
+        if _REASON_PATTERN.fullmatch(reason_code) is None:
+            raise ValueError("Gateway execution failure reason is invalid")
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 
 
 class PersistentExecutionStore(Protocol):
@@ -112,10 +126,10 @@ class PersistentExecutionStore(Protocol):
         """Record a terminal state without making an execution retryable."""
 
 
-class MockGatewayEnforcement(ExistingToolEnforcement):
-    """Test-only, fail-closed implementation of the atomic Gateway boundary.
+class GatewayToolEnforcement(ExistingToolEnforcement):
+    """Fail-closed atomic policy/risk, approval, replay, and tool boundary.
 
-    Policy/risk evaluation and synthetic execution share one locked call.
+    Policy/risk evaluation and operation dispatch share one locked call.
     The instance remembers any operation whose dispatch began, including an
     operation with an uncertain result, so it cannot dispatch that request
     again.
@@ -125,7 +139,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
         self,
         policy_risk_evaluator: GatewayPolicyRiskEvaluator,
         tool_registry: ToolRegistry,
-        executor: SyntheticOperationExecutor,
+        executor: GatewayOperationExecutor,
         *,
         risk_hitl_threshold: int = 10,
         clock: Callable[[], datetime] | None = None,
@@ -152,7 +166,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
         gateway_approval: ApprovalRecord | None = None,
     ) -> ToolBoundaryResult:
         if not isinstance(request, ConstrainedToolRequest):
-            raise TypeError("mock Gateway boundary requires a constrained request")
+            raise TypeError("Gateway boundary requires a constrained request")
 
         async with self._lock:
             key = (request.request_id, request.grant_id)
@@ -199,7 +213,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
                 registered = self._tool_registry.is_registered(request.tool_name)
             except Exception as exc:
                 logger.error(
-                    "Mock Gateway tool registry failed (%s); operation denied",
+                    "Gateway tool registry failed (%s); operation denied",
                     type(exc).__name__,
                 )
                 return self._result(
@@ -247,7 +261,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
                 policy = await self._policy_risk_evaluator.evaluate(request)
             except GatewayPolicyEvaluationError as exc:
                 logger.error(
-                    "Mock Gateway policy evaluation failed (%s); operation denied",
+                    "Gateway policy evaluation failed (%s); operation denied",
                     type(exc).__name__,
                 )
                 return self._result(
@@ -258,7 +272,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
                 )
             except GatewayRiskEvaluationError as exc:
                 logger.error(
-                    "Mock Gateway risk evaluation failed (%s); operation denied",
+                    "Gateway risk evaluation failed (%s); operation denied",
                     type(exc).__name__,
                 )
                 return self._result(
@@ -269,7 +283,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
                 )
             except Exception as exc:
                 logger.error(
-                    "Mock Gateway policy/risk evaluation failed (%s); operation denied",
+                    "Gateway policy/risk evaluation failed (%s); operation denied",
                     type(exc).__name__,
                 )
                 return self._result(
@@ -392,16 +406,30 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
             self._dispatched.add(key)
             try:
                 succeeded = await self._executor.execute(request)
+            except GatewayExecutionNotStarted as exc:
+                logger.warning(
+                    "Gateway operation was not dispatched (%s)",
+                    exc.reason_code,
+                )
+                if not self._finish_execution(request, "FAILED"):
+                    return ToolBoundaryResult(decision, False, None)
+                return self._result(
+                    request,
+                    DecisionStatus.DENY,
+                    exc.reason_code,
+                    attempted=False,
+                    policy=policy,
+                )
             except Exception as exc:
                 logger.error(
-                    "Synthetic operation result is unknown (%s); request is not retryable",
+                    "Gateway operation result is unknown (%s); request is not retryable",
                     type(exc).__name__,
                 )
                 self._finish_execution(request, "UNKNOWN")
                 return ToolBoundaryResult(decision, True, None)
             if type(succeeded) is not bool:
                 logger.error(
-                    "Synthetic executor returned an invalid result; request is not retryable"
+                    "Gateway executor returned an invalid result; request is not retryable"
                 )
                 self._finish_execution(request, "UNKNOWN")
                 return ToolBoundaryResult(decision, True, None)
@@ -575,3 +603,7 @@ class MockGatewayEnforcement(ExistingToolEnforcement):
             quarantine=policy.quarantine if policy else False,
             hitl_required=status is DecisionStatus.HITL_REQUIRED,
         )
+
+
+class MockGatewayEnforcement(GatewayToolEnforcement):
+    """Compatibility name for the isolated synthetic development boundary."""

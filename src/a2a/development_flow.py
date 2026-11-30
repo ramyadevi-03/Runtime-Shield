@@ -20,7 +20,10 @@ from src.a2a.enforcement import (
     A2AEnforcementAdapter,
     InMemoryEnforcementAuditSink,
 )
-from src.a2a.gateway_adapter import MockGatewayEnforcement
+from src.a2a.gateway_adapter import (
+    GatewayOperationExecutor,
+    GatewayToolEnforcement,
+)
 from src.a2a.identity import (
     AuthenticatedCaller,
     CallerAuthenticator,
@@ -79,8 +82,8 @@ class SyntheticSocExecutor:
 @dataclass(frozen=True)
 class DevelopmentFlow:
     adapter: A2AEnforcementAdapter
-    gateway: MockGatewayEnforcement
-    executor: SyntheticSocExecutor
+    gateway: GatewayToolEnforcement
+    executor: GatewayOperationExecutor
     approval_workflow: ApprovalWorkflow
     authorization_audit: InMemoryAuditSink
     enforcement_audit: InMemoryEnforcementAuditSink
@@ -103,8 +106,9 @@ def build_development_flow(
     clock: Callable[[], datetime] | None = None,
     trace_id: str = DEVELOPMENT_TRACE_ID,
     persistent_state: PersistentDevelopmentState | None = None,
+    tool_executor: GatewayOperationExecutor | None = None,
 ) -> DevelopmentFlow:
-    """Compose the tested A2A adapter with the real policy and mock executor."""
+    """Compose the A2A adapter with an explicit synthetic or Gateway executor."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("development flow clock must be timezone aware")
     fixed_clock = clock or (lambda: now)
@@ -120,21 +124,37 @@ def build_development_flow(
         if is_isolation
         else {"case_id": "LM-A2A-CASE-001"}
     )
-    mappings = tuple(tool_mappings) if tool_mappings is not None else (
-        A2AToolMapping(
-            action=scenario["action"],
-            target_agent_id=scenario["target_agent_id"],
-            resource=scenario["resource"],
-            tool_name=tool_name,
-            required_scopes=frozenset(scenario["scopes"]),
-            arguments=arguments,
-            synthetic=True,
-        ),
-    )
-    if not mappings or any(not mapping.synthetic for mapping in mappings):
-        raise ValueError("development flow accepts synthetic tool mappings only")
+    if tool_mappings is None:
+        if tool_executor is not None:
+            raise ValueError("an injected Gateway executor requires explicit mappings")
+        mappings = (
+            A2AToolMapping(
+                action=scenario["action"],
+                target_agent_id=scenario["target_agent_id"],
+                resource=scenario["resource"],
+                tool_name=tool_name,
+                required_scopes=frozenset(scenario["scopes"]),
+                arguments=arguments,
+                synthetic=True,
+            ),
+        )
+    else:
+        mappings = tuple(tool_mappings)
+    if not mappings:
+        raise ValueError("development flow requires at least one tool mapping")
+    if tool_executor is None:
+        if any(not mapping.synthetic for mapping in mappings):
+            raise ValueError(
+                "non-synthetic mappings require an explicitly injected Gateway executor"
+            )
+        executor: GatewayOperationExecutor = SyntheticSocExecutor()
+    else:
+        if any(mapping.synthetic for mapping in mappings):
+            raise ValueError(
+                "synthetic mappings cannot be sent to an injected Gateway executor"
+            )
+        executor = tool_executor
     registered_tools = {mapping.tool_name for mapping in mappings}
-    executor = SyntheticSocExecutor()
     registry = SyntheticToolRegistry(registered_tools)
     mapper = A2AToolMapper(registry, mappings, allow_synthetic=True)
 
@@ -195,7 +215,7 @@ def build_development_flow(
         gateway_evaluator = RuntimeShieldGatewayPolicyRiskEvaluator(
             gateway_opa, risk_ledger=risk_ledger
         )
-    gateway = MockGatewayEnforcement(
+    gateway = GatewayToolEnforcement(
         gateway_evaluator,
         registry,
         executor,

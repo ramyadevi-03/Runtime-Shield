@@ -25,24 +25,42 @@ TEST_NOW = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
 class OpaCliEvaluator:
     """Runs the checked-in Rego in a local OPA CLI process, never over HTTP."""
 
-    def __init__(self, executable: str) -> None:
+    def __init__(self, executable: str, container: str | None = None) -> None:
         self.executable = executable
+        self.container = container
 
     def evaluate(self, policy_input: Mapping[str, Any]) -> PolicyResult:
-        completed = subprocess.run(
-            [
+        command = [
+            self.executable,
+            "eval",
+            "--format=json",
+            "--data",
+            str(POLICY_PATH),
+            "--stdin-input",
+            "data.runtime_shield.a2a.authz.decision",
+        ]
+        if self.container is not None:
+            command = [
                 self.executable,
+                "exec",
+                "--user",
+                "10001:10001",
+                "-i",
+                self.container,
+                "/opa",
                 "eval",
                 "--format=json",
                 "--data",
-                str(POLICY_PATH),
+                "/policy/a2a_security.rego",
                 "--stdin-input",
                 "data.runtime_shield.a2a.authz.decision",
-            ],
+            ]
+        completed = subprocess.run(
+            command,
             input=json.dumps(policy_input),
             text=True,
             capture_output=True,
-            timeout=10,
+            timeout=20,
             check=False,
         )
         if completed.returncode != 0:
@@ -75,9 +93,58 @@ class OpaCliEvaluator:
 def opa_evaluator() -> OpaCliEvaluator:
     configured = os.environ.get("OPA_BINARY")
     executable = configured or shutil.which("opa")
-    if not executable:
-        pytest.skip("local OPA CLI is required to verify the Rego policy")
-    return OpaCliEvaluator(executable)
+    if executable:
+        return OpaCliEvaluator(executable)
+
+    container = os.environ.get("OPA_CONTAINER")
+    if container:
+        if container != "runtime-shield-a2a-dev-opa-1":
+            pytest.fail("OPA_CONTAINER must be the isolated A2A demo OPA container")
+        docker = shutil.which("docker")
+        if not docker:
+            pytest.fail("Docker CLI is required for the configured local OPA container")
+        image = subprocess.run(
+            [docker, "inspect", "--format", "{{.Config.Image}}", container],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        running = subprocess.run(
+            [docker, "inspect", "--format", "{{.State.Running}}", container],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        version = subprocess.run(
+            [
+                docker,
+                "exec",
+                "--user",
+                "10001:10001",
+                container,
+                "/opa",
+                "version",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if (
+            image.returncode != 0
+            or image.stdout.strip() != "openpolicyagent/opa:1.23.0"
+            or running.returncode != 0
+            or running.stdout.strip() != "true"
+            or version.returncode != 0
+            or "Version: 1.23.0" not in version.stdout
+            or "Rego Version: v1" not in version.stdout
+        ):
+            pytest.fail("configured local OPA container did not pass identity/version checks")
+        return OpaCliEvaluator(docker, container)
+
+    pytest.skip("local OPA CLI is required to verify the Rego policy")
 
 
 @pytest.fixture

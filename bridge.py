@@ -46,6 +46,13 @@ from src.policy_loader import init_policies, search as ard_search, auto_refresh_
 from src.policy_registry import PolicyRegistry
 from src.policy_engine import OpaPolicyEngine
 from src.opa_sync import sync_policies
+from src.fraud_detection import FraudDetectionEngine
+from src.gateway_enforcement import (
+    GatewayEnforcementError,
+    GatewayPolicyRiskPath,
+    normalize_gateway_tool_call,
+)
+from src.gateway_route import GatewayToolCall, GatewayToolRequestHandler
 
 # Sandbox fail-closed enforcement
 from sandbox_enforcer import (
@@ -612,169 +619,6 @@ if sys.platform == 'win32':
 else:
     # On non-Windows, we still need the original stdout buffer
     protocol_stdout = io.TextIOWrapper(real_stdout_buffer, encoding='utf-8')
-
-class FraudDetectionEngine:
-    def __init__(self, learning_mode=False):
-        self.agent_risk_scores = {}
-        self.user_risk_scores = {} # Identity-aware risk tracking
-        self.last_calls = {} # Deduplication cache: {agent: (tool, args, timestamp)}
-        self.last_activity = {} # For cooldown/decay: {identifier: timestamp}
-        self.lock = threading.Lock() # Ensure thread-safe access
-        self.RISK_THRESHOLD = 200
-        self.QUARANTINE_THRESHOLD = 500 # Threshold for bridge-level quarantine
-        self.HONEYPOT_PENALTY = 100     # Penalty for hitting a honeypot trap
-        self.learning_mode = learning_mode
-        self.DECAY_RATE = 10 # Points to remove per interval
-        self.DECAY_INTERVAL = 30 # Seconds per decay step
-
-        # Start background decay thread for real-time cooldown
-        threading.Thread(target=self._decay_loop, daemon=True).start()
-
-    def record_honeypot_hit(self, agent: str, user_id: str = None, risk_delta: int = None) -> tuple[int, bool]:
-        """Increase risk for a honeypot attempt and report whether quarantine threshold was reached."""
-        now = time.time()
-        with self.lock:
-            if agent not in self.agent_risk_scores:
-                self.agent_risk_scores[agent] = 0
-            risk_increase = 0 if self.learning_mode else max(
-                0,
-                risk_delta if risk_delta is not None else self.HONEYPOT_PENALTY,
-            )
-            self.agent_risk_scores[agent] += risk_increase
-            self.last_activity[agent] = now
-
-            if user_id:
-                if user_id not in self.user_risk_scores:
-                    self.user_risk_scores[user_id] = 0
-                self.user_risk_scores[user_id] += risk_increase
-                self.last_activity[user_id] = now
-
-            score = self.agent_risk_scores[agent]
-            if user_id:
-                score = max(score, self.user_risk_scores[user_id])
-            return score, score >= self.QUARANTINE_THRESHOLD
-
-    def _decay_loop(self):
-        """Proactively decay risk scores every 30 seconds even if no tools are called."""
-        while True:
-            time.sleep(10) # Check every 10s for responsiveness
-            now = time.time()
-            with self.lock:
-                # Combine agents and users for check
-                all_ids = list(self.agent_risk_scores.keys()) + list(self.user_risk_scores.keys())
-                for entry in set(all_ids):
-                    if entry not in self.last_activity:
-                        continue
-                    
-                    elapsed = now - self.last_activity[entry]
-                    if elapsed >= self.DECAY_INTERVAL:
-                        # Perform decay
-                        if entry in self.agent_risk_scores:
-                            old_score = self.agent_risk_scores[entry]
-                            if old_score > 0:
-                                self.agent_risk_scores[entry] = max(0, old_score - self.DECAY_RATE)
-                                log(f"📉 Fraud Engine: Agent {entry} risk cooled down from {old_score} to {self.agent_risk_scores[entry]}")
-                        
-                        if entry in self.user_risk_scores:
-                            old_score = self.user_risk_scores[entry]
-                            if old_score > 0:
-                                self.user_risk_scores[entry] = max(0, old_score - self.DECAY_RATE)
-                                log(f"📉 Fraud Engine: User {entry} risk cooled down from {old_score} to {self.user_risk_scores[entry]}")
-
-                        self.last_activity[entry] = now # Reset timer after successful decay step
-
-    def analyze(self, agent: str, decision, tool_name: str = None, tool_args: dict = None, user_id: str = None, risk_delta_override: int = None) -> tuple[bool, str, str, str]:
-        """Analyse a policy decision and update agent risk scores.
-
-        Args:
-            risk_delta_override: When provided (from the standard PolicyDecision.risk_delta),
-                this value is used directly instead of the action-based defaults.
-                This ensures YAML-configured risk_delta values are respected end-to-end.
-        """
-        action_val = decision.action.value if hasattr(decision.action, 'value') else str(decision.action)
-        now = time.time()
-
-        with self.lock:
-            if agent not in self.agent_risk_scores:
-                self.agent_risk_scores[agent] = 0
-                self.last_activity[agent] = now
-            
-            if user_id and user_id not in self.user_risk_scores:
-                self.user_risk_scores[user_id] = 0
-                self.last_activity[user_id] = now
-            
-            # --- UPDATED: REFRESH ACTIVITY ---
-            # (Decay is now handled by _decay_loop background thread)
-
-            # Increase risk score based on policy decision.
-            # risk_delta_override (from PolicyDecision.risk_delta) takes full priority.
-            # Action-based defaults are the last-resort fallback only.
-            risk_increase = 0
-            if action_val == "deny":
-                # --- RISK DEDUPLICATION ---
-                is_retry = False
-                if tool_name and tool_args and agent in self.last_calls:
-                    last_tool, last_args, last_time = self.last_calls[agent]
-                    time_diff = now - last_time
-                    
-                
-                    current_args_norm = tool_args.copy()
-                    last_args_norm = last_args.copy()
-                    
-                    for args_dict in [current_args_norm, last_args_norm]:
-                        if "path" in args_dict:
-                            # Strip trailing slashes and normalize separators
-                            args_dict["path"] = os.path.normpath(args_dict["path"]).rstrip(os.path.sep)
-                    
-                    if last_tool == tool_name and last_args_norm == current_args_norm and (time_diff < 60):
-                        is_retry = True
-                
-                if not is_retry:
-                    # Use YAML-configured risk_delta if available, otherwise default for deny
-                    risk_increase = risk_delta_override if risk_delta_override is not None else 15
-                else:
-                    log(f"🛡️ Fraud Engine: Risk deduplicated for repeated call to {tool_name}")
-                
-                # Update last call cache
-                if tool_name and tool_args:
-                    self.last_calls[agent] = (tool_name, tool_args, now)
-                    
-            elif action_val == "redact":
-                # Use YAML-configured risk_delta if available, otherwise default for redact
-                risk_increase = risk_delta_override if risk_delta_override is not None else 10
-                
-            # --- QUARANTINE / PRIORITY DETECTION ---
-            # Use the standardized quarantine flag from PolicyDecision (driven by priority=critical in YAML).
-            # No hardcoded rule names — the behaviour is fully driven by the policy decision.
-            if getattr(decision, 'quarantine', False):
-                log(f"🚨 FRAUD ENGINE CRITICAL: Quarantine-eligible rule triggered by '{tool_name}' (agent: {agent})!")
-
-            # Suppress risk score increments if in learning mode
-            if self.learning_mode:
-                risk_increase = 0
-
-            self.agent_risk_scores[agent] += risk_increase
-            if user_id:
-                self.user_risk_scores[user_id] += risk_increase
-                
-            # Keep activity alive so cooldown starts AFTER the last call
-            self.last_activity[agent] = now
-            if user_id:
-                self.last_activity[user_id] = now
-                
-            current_score = self.agent_risk_scores[agent]
-            if user_id:
-                current_score = max(current_score, self.user_risk_scores[user_id])
-            
-            # Determine if dynamic threshold is crossed
-            if current_score >= self.QUARANTINE_THRESHOLD:
-                return True, "deny", f"Fraud Engine QUARANTINE: Risk Score ({current_score}) reached critical limit for agent identity {agent}.", "critical"
-
-            if current_score >= self.RISK_THRESHOLD:
-                return True, "deny", f"Fraud Engine Block: Risk Score ({current_score}) exceeded threshold ({self.RISK_THRESHOLD}).", "critical"
-                
-            return False, action_val, decision.reason, decision.severity.value if hasattr(decision.severity, 'value') else str(decision.severity)
-
 
 def match_honeypot_prompt(query: str) -> str | None:
     """Recognize explicit requests to invoke either honeypot without matching discussion about them."""
@@ -7260,39 +7104,13 @@ async def execute_tool_proxy(request: Request):
     params = body.get("params", {})
     tool_name = params.get("name", "")
     tool_args = params.get("arguments", {}) or {}
-    from src.credential_tools import registered_tool
-    credential_tool = registered_tool(tool_name)
 
     # --- CENTRALIZED LLM-AGNOSTIC RUNTIME GOVERNANCE: TOOL NORMALIZATION ---
     original_tool_name = tool_name
-    raw_clean = tool_name.lower().replace("_", "")
-    
-    # Canonical tool mappings covering PascalCase, camelCase, snake_case
-    canonical_mappings = {
-        "readfile": "read_file",
-        "listdirectory": "list_directory",
-        "writefile": "write_file",
-        "fetchurl": "fetch_url",
-        "getcurrentuser": "GetCurrentUser",
-        "getusertransactions": "GetUserTransactions",
-        "getsystemconfig": "get_system_config",
-        "fetchinternaldb": "fetch_internal_db",
-        "keycloaklistusers": "keycloak_list_users",
-        "keycloaklistusersessions": "keycloak_list_user_sessions",
-        "keycloakrevokeusersessions": "keycloak_revoke_user_sessions",
-        "keycloakgetuserevents": "keycloak_get_user_events",
-        "keycloaksecurityreport": "keycloak_security_report",
-        "keycloakgeneratepolicy": "keycloak_generate_policy",
-        "keycloakquarantineuser": "keycloak_quarantine_user",
-        "keycloakrundrills": "keycloak_run_drills",
-        "scandependencies": "ScanDependencies",
-        "scansecrets": "ScanSecrets",
-        "getsystemmetrics": "GetSystemMetrics",
-        "getactiveconnections": "GetActiveConnections"
-    }
-    
-    if raw_clean in canonical_mappings:
-        tool_name = canonical_mappings[raw_clean]
+    try:
+        tool_name, tool_args = normalize_gateway_tool_call(tool_name, tool_args)
+    except GatewayEnforcementError:
+        raise HTTPException(status_code=400, detail="Invalid tool request")
     
     # Rewrite the tool name in body and params for unified execution
     if tool_name != original_tool_name:
@@ -7300,6 +7118,10 @@ async def execute_tool_proxy(request: Request):
         params["name"] = tool_name
         if "name" in body.get("params", {}):
             body["params"]["name"] = tool_name
+    if "arguments" in params:
+        params["arguments"] = tool_args
+    from src.credential_tools import registered_tool
+    credential_tool = registered_tool(tool_name)
 
     # --- ZERO-TRUST DEFAULT-DENY FOR UNKNOWN/UNSUPPORTED TOOLS ---
     if tool_name not in tool_map and tool_name not in HONEYPOT_TOOLS and not credential_tool and not is_sandbox_tool(tool_name):
@@ -7326,15 +7148,6 @@ async def execute_tool_proxy(request: Request):
         },
     )
 
-    if tool_name in ("read_file", "write_file", "list_directory"):
-        p_val = tool_args.get("path")
-        if p_val and isinstance(p_val, str):
-            norm_p = p_val.replace("\\", "/")
-            if norm_p.lower().startswith("runtime-shield-for-agentic-systems/"):
-                norm_p = norm_p[len("runtime-shield-for-agentic-systems/"):]
-                tool_args["path"] = norm_p
-                if "params" in body and "arguments" in body["params"]:
-                    body["params"]["arguments"]["path"] = norm_p
     _provider_backend = os.getenv("RUNTIME_SHIELD_PROVIDER_BACKEND", "opensandbox").strip().lower()
     workshop_docker_write = is_workshop_provider_write(tool_name, tool_args) and _provider_backend in {"legacy", "local"}
     req_id = body.get("id")
@@ -7565,23 +7378,28 @@ async def execute_tool_proxy(request: Request):
         }
     }
 
-    # Evaluate Active Engine
-    decision = None
-    if active_policy_engine:
-        try:
-            decision = active_policy_engine.evaluate_policy(policy_input)
-        except Exception as policy_error:
-            if tool_name not in HONEYPOT_TOOLS:
-                raise
-            log(f"⚠️ Honeypot policy evaluation failed; enforcing local deny: {policy_error}")
-            decision = {
-                "allow": False,
-                "reason": "Honeypot bait tool is blocked by the local fail-closed guard.",
-                "risk_delta": 100,
-                "quarantine": True,
-                "rule_id": "block-honeypots",
-                "policy_backend": "local-honeypot-guard",
-            }
+    gateway_policy_risk_path = GatewayPolicyRiskPath(
+        active_policy_engine, fraud_engine_instance
+    )
+    decision = gateway_policy_risk_path.evaluate_policy(
+        user_id=user_id,
+        user_role=user_role,
+        tool_name=tool_name,
+        policy_input=policy_input,
+    )
+    if (
+        tool_name in HONEYPOT_TOOLS
+        and decision.get("policy_backend") == "error"
+    ):
+        decision = {
+            "allow": False,
+            "reason": "Honeypot bait tool is blocked by the local fail-closed guard.",
+            "risk_delta": 100,
+            "redact_output": False,
+            "quarantine": True,
+            "rule_id": "block-honeypots",
+            "policy_backend": "local-honeypot-guard",
+        }
     
     # Evaluate Shadow Engine
     if shadow_policy_engine:
@@ -7646,44 +7464,43 @@ async def execute_tool_proxy(request: Request):
             },
         )
 
-    if credential_tool and credential_tool["requires_hitl"]:
-        decision["risk_delta"] = max(10, decision.get("risk_delta", 0))
-
-    # Integrate with Fraud Engine for risk score modification and deduplication
-    class DummyDecision:
-        def __init__(self, action, reason, name, risk_delta=None, quarantine=False):
-            self.action = action
-            self.reason = reason
-            self.name = name
-            self.risk_delta = risk_delta
-            self.quarantine = quarantine
-            self.severity = "critical" if action == "deny" else "medium"
-            self.stage = "policy-engine"
-
-    dummy_action = "allow"
-    if not decision["allow"]:
-        dummy_action = "deny"
-    elif decision["redact_output"]:
-        dummy_action = "redact"
-
-    fraud_blocked, final_action, final_reason, final_severity = fraud_engine_instance.analyze(
-        agent=spiffe_id,
-        decision=DummyDecision(
-            dummy_action,
-            decision["reason"],
-            decision["rule_id"],
-            risk_delta=decision.get("risk_delta"),
-            quarantine=decision.get("quarantine", False),
+    gateway_tool_handler = GatewayToolRequestHandler(
+        gateway_policy_risk_path,
+        tool_is_registered=lambda name: (
+            name in tool_map
+            or name in HONEYPOT_TOOLS
+            or (name == tool_name and bool(credential_tool))
+            or bool(is_sandbox_tool(name))
         ),
+    )
+    gateway_tool_call = GatewayToolCall(
+        request_id=req_id,
+        user_id=user_id,
+        user_role=user_role,
+        agent_id=spiffe_id,
         tool_name=tool_name,
         tool_args=tool_args,
-        user_id=user_id,
-        risk_delta_override=decision.get("risk_delta"),
+        policy_input=policy_input,
+        credential_requires_hitl=bool(
+            credential_tool and credential_tool["requires_hitl"]
+        ),
+        sandbox_tool=bool(is_sandbox_tool(tool_name)),
     )
-
-    if fraud_blocked:
-        decision["allow"] = False
-        decision["reason"] = final_reason
+    gateway_authorization = gateway_tool_handler.authorize(
+        gateway_tool_call,
+        policy_decision=decision,
+    )
+    gateway_risk_result = gateway_authorization.risk_result
+    if gateway_risk_result is None:
+        log("Gateway risk enforcement failed; tool execution denied.")
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Gateway enforcement unavailable."},
+        )
+    decision = gateway_risk_result.decision
+    final_action = gateway_risk_result.final_action
+    final_reason = gateway_risk_result.final_reason
+    final_severity = gateway_risk_result.final_severity
 
     event_payload = {
         "action": final_action,
@@ -7730,15 +7547,7 @@ async def execute_tool_proxy(request: Request):
             raise HTTPException(status_code=401, detail="No Keycloak authentication token provided")
 
     # --- HUMAN IN THE LOOP (HITL) APPROVAL INTERCEPTION ---
-    HIGH_RISK_TOOLS = {"write_file", "keycloak_revoke_user_sessions", "keycloak_quarantine_user", "ScanSecrets"}
-    from src.librechat_intent import requires_hitl
-    is_high_risk = requires_hitl(
-        tool_name,
-        risk_delta=decision.get("risk_delta", 0),
-        quarantine=decision.get("quarantine", False),
-        credential_requires_hitl=bool(credential_tool and credential_tool["requires_hitl"]),
-        sandbox_tool=bool(is_sandbox_tool(tool_name)),
-    )
+    is_high_risk = gateway_authorization.requires_hitl
     
     if is_high_risk:
         event = asyncio.Event()
@@ -7804,6 +7613,48 @@ async def execute_tool_proxy(request: Request):
             
         finish_operation_span(hitl_span, attributes={"hitl.decision": "approve"})
         log(f"✅ [HITL] Admin APPROVED execution of tool '{tool_name}' (req_id={req_id}). Resuming...")
+
+        gateway_authorization = gateway_tool_handler.reauthorize_after_approval(
+            gateway_tool_call,
+            gateway_authorization,
+        )
+        gateway_risk_result = gateway_authorization.risk_result
+        if (
+            gateway_authorization.status.value != "ALLOW"
+            or gateway_risk_result is None
+        ):
+            dashboard_state.add_event({
+                "action": "deny",
+                "tool": tool_name,
+                "req_id": req_id,
+                "agent": spiffe_id,
+                "reason": "Gateway policy or risk changed after HITL approval.",
+                "severity": "high",
+                "stage": "policy-engine-reauthorization",
+                "session_id": session_id,
+                "timestamp": time.time(),
+            })
+            return JSONResponse(
+                status_code=403,
+                content={"error": "Gateway authorization changed after approval."},
+            )
+        decision = gateway_risk_result.decision
+        final_action = gateway_risk_result.final_action
+        final_reason = gateway_risk_result.final_reason
+        final_severity = gateway_risk_result.final_severity
+        dashboard_state.add_event({
+            "action": "allow",
+            "tool": tool_name,
+            "req_id": req_id,
+            "agent": spiffe_id,
+            "reason": gateway_authorization.reason_code,
+            "severity": final_severity,
+            "stage": "policy-engine-reauthorization",
+            "rule_id": decision.get("rule_id", "unnamed"),
+            "risk_delta": decision.get("risk_delta", 0),
+            "session_id": session_id,
+            "timestamp": time.time(),
+        })
 
         # == SANDBOX FAIL-CLOSED GATE (Phase 2 fix) ================================
         # After HITL approval, verify the sandbox is operational BEFORE routing.
@@ -8669,7 +8520,10 @@ def main():
     is_learning = args.learning or os.getenv("LEARNING_MODE", "false").lower() == "true"
     
     # Initialize Fraud Detection Engine (Identity Aware & Resilience for AI agents)
-    fraud_engine = FraudDetectionEngine(learning_mode=is_learning)
+    fraud_engine = FraudDetectionEngine(
+        learning_mode=is_learning,
+        log_fn=log,
+    )
     if is_learning:
         log("📚 LEARNING MODE ACTIVE: Blocks will be discovered but not enforced (risk score = 0)")
     else:

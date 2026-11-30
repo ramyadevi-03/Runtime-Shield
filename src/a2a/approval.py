@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import re
 from types import MappingProxyType
 from typing import Callable, Protocol
 from uuid import uuid4
@@ -17,6 +18,9 @@ from src.a2a.authorization import TrustedA2AApproval
 from src.a2a.decision import DecisionStatus
 from src.a2a.delegation import DelegationRequest
 from src.a2a.telemetry import A2ATelemetryAdapter
+
+
+_OPERATION_FINGERPRINT_PATTERN = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
 class ApprovalStatus(str, Enum):
@@ -162,11 +166,16 @@ class ApprovalRecord:
     approver_permissions: frozenset[str] = frozenset()
     approved_at: datetime | None = None
     reason_code: str = "approval_pending"
+    operation_fingerprint: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "approver_permissions", frozenset(self.approver_permissions)
         )
+        fingerprint = self.operation_fingerprint or operation_fingerprint(self.operation)
+        if _OPERATION_FINGERPRINT_PATTERN.fullmatch(fingerprint) is None:
+            raise ValueError("approved operation fingerprint is invalid")
+        object.__setattr__(self, "operation_fingerprint", fingerprint)
 
     def trusted_a2a_approval(self) -> TrustedA2AApproval | None:
         if self.context.phase == "tool_boundary":
@@ -195,11 +204,11 @@ class ApprovalRecord:
             resource=self.context.resource,
             scopes=self.context.delegated_scopes,
             expires_at=self.context.expires_at,
-            approved_operation_digest=_approved_operation_digest(self.operation),
+            approved_operation_digest=self.operation_fingerprint,
         )
 
 
-def _approved_operation_digest(operation: ApprovedOperation) -> str:
+def operation_fingerprint(operation: ApprovedOperation) -> str:
     canonical = json.dumps(
         {
             "action": operation.action,
@@ -237,6 +246,7 @@ class ApprovalWorkflow(Protocol):
         action: ApprovalAction,
         *,
         approved_operation: ApprovedOperation | None = None,
+        approved_operation_fingerprint: str | None = None,
     ) -> ApprovalRecord:
         """Apply an authenticated approver's decision to a pending ticket."""
 
@@ -282,7 +292,10 @@ class InMemoryApprovalWorkflow:
             existing_id = self._by_delegation.get(key)
             if existing_id is not None:
                 existing = self._records[existing_id]
-                if existing.context != context or existing.operation != operation:
+                if (
+                    existing.context != context
+                    or existing.operation_fingerprint != operation_fingerprint(operation)
+                ):
                     raise ApprovalStateError("approval_context_conflict")
                 return existing
             record = ApprovalRecord(
@@ -314,6 +327,7 @@ class InMemoryApprovalWorkflow:
         action: ApprovalAction,
         *,
         approved_operation: ApprovedOperation | None = None,
+        approved_operation_fingerprint: str | None = None,
     ) -> ApprovalRecord:
         now = self._now()
         try:
@@ -342,13 +356,25 @@ class InMemoryApprovalWorkflow:
                 raise ApprovalStateError("approval_not_pending")
             if approver.user_id == record.context.initiating_user_id:
                 raise ApprovalStateError("approver_must_be_independent")
+            supplied_fingerprint = approved_operation_fingerprint
+            if approved_operation is not None:
+                calculated_fingerprint = operation_fingerprint(approved_operation)
+                if (
+                    supplied_fingerprint is not None
+                    and supplied_fingerprint != calculated_fingerprint
+                ):
+                    raise ApprovalStateError("approved_operation_mismatch")
+                supplied_fingerprint = calculated_fingerprint
             if action is ApprovalAction.APPROVE:
-                if approved_operation != record.operation:
+                if supplied_fingerprint != record.operation_fingerprint:
                     raise ApprovalStateError("approved_operation_mismatch")
                 next_status = ApprovalStatus.APPROVED
                 reason_code = "human_approved"
             else:
-                if approved_operation is not None and approved_operation != record.operation:
+                if (
+                    supplied_fingerprint is not None
+                    and supplied_fingerprint != record.operation_fingerprint
+                ):
                     raise ApprovalStateError("approved_operation_mismatch")
                 next_status = ApprovalStatus.DENIED
                 reason_code = "human_denied"
@@ -385,7 +411,7 @@ class InMemoryApprovalWorkflow:
                 raise ApprovalStateError("approval_context_mismatch")
             if not self._verified_context_matches(record.context, verified_context):
                 raise ApprovalStateError("approval_identity_mismatch")
-            if operation != record.operation:
+            if operation_fingerprint(operation) != record.operation_fingerprint:
                 raise ApprovalStateError("approved_operation_mismatch")
             updated = replace(
                 record,

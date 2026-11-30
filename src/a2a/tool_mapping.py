@@ -44,6 +44,7 @@ class ConstrainedToolRequest:
     workload_identity: str
     target_agent_id: str
     delegated_scopes: frozenset[str]
+    required_scopes: frozenset[str]
     audience: str
     action: str
     resource: str
@@ -53,7 +54,16 @@ class ConstrainedToolRequest:
     trace_id: str | None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "delegated_scopes", frozenset(self.delegated_scopes))
+        delegated_scopes = frozenset(self.delegated_scopes)
+        required_scopes = frozenset(self.required_scopes)
+        if (
+            not required_scopes
+            or any(not isinstance(scope, str) or not scope for scope in required_scopes)
+            or not required_scopes.issubset(delegated_scopes)
+        ):
+            raise ValueError("tool request required scopes are invalid")
+        object.__setattr__(self, "delegated_scopes", delegated_scopes)
+        object.__setattr__(self, "required_scopes", required_scopes)
         arguments = dict(self.arguments)
         if any(
             not isinstance(key, str)
@@ -162,6 +172,7 @@ class A2AToolMapper:
             workload_identity=delegation.workload_identity,
             target_agent_id=delegation.target_agent_id,
             delegated_scopes=delegation.delegated_scopes,
+            required_scopes=mapping.required_scopes,
             audience=delegation.audience,
             action=delegation.action,
             resource=delegation.resource,

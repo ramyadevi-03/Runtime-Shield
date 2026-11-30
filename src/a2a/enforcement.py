@@ -11,7 +11,7 @@ import logging
 import math
 import re
 import secrets
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, runtime_checkable
 from src.a2a.approval import (
     ApprovalRecord,
     ApprovalStateError,
@@ -19,6 +19,7 @@ from src.a2a.approval import (
     ApprovalWorkflow,
     ApprovedOperation,
     PendingApprovalContext,
+    operation_fingerprint,
 )
 from src.a2a.authorization import A2AAuthorizer, TrustedA2AApproval
 from src.a2a.decision import AuthorizationDecision, DecisionStatus
@@ -119,8 +120,10 @@ class ToolBoundaryResult:
             raise ValueError("tool boundary result has no valid decision")
         if type(self.execution_attempted) is not bool:
             raise ValueError("tool boundary execution state is invalid")
-        if self.execution_attempted and type(self.execution_succeeded) is not bool:
-            raise ValueError("tool boundary must report execution success")
+        if self.execution_attempted and self.execution_succeeded is not None and type(
+            self.execution_succeeded
+        ) is not bool:
+            raise ValueError("tool boundary execution result is invalid")
         if not self.execution_attempted and self.execution_succeeded is not None:
             raise ValueError("unattempted execution cannot have a success result")
 
@@ -132,6 +135,22 @@ class ExistingToolEnforcement(Protocol):
         self, request: ConstrainedToolRequest
     ) -> ToolBoundaryResult:
         """Reauthorize the exact request and execute only within that same boundary call."""
+
+
+@runtime_checkable
+class ApprovalAwareToolEnforcement(Protocol):
+    async def enforce_after_approval(
+        self, request: ConstrainedToolRequest, approval_record: ApprovalRecord
+    ) -> ToolBoundaryResult:
+        """Reauthorize an approved tool-boundary operation before execution."""
+
+
+class GatewayPolicyEvaluationError(RuntimeError):
+    """The isolated Runtime Shield policy evaluator failed."""
+
+
+class GatewayRiskEvaluationError(RuntimeError):
+    """The isolated Runtime Shield risk evaluator failed."""
 
 
 @dataclass(frozen=True)
@@ -153,6 +172,9 @@ class EnforcementAuditEvent:
     resource_ref: str | None
     action: str | None
     tool_name: str | None
+    risk_delta: int | None
+    risk_classification: str | None
+    quarantine: bool | None
     delegated_scope_count: int
     effective_permission_count: int
     execution_authorized: bool
@@ -179,6 +201,9 @@ class EnforcementAuditEvent:
             "resource_ref": self.resource_ref,
             "action": self.action,
             "tool_name": self.tool_name,
+            "risk_delta": self.risk_delta,
+            "risk_classification": self.risk_classification,
+            "quarantine": self.quarantine,
             "delegated_scope_count": self.delegated_scope_count,
             "effective_permission_count": self.effective_permission_count,
             "execution_authorized": self.execution_authorized,
@@ -557,7 +582,8 @@ class A2AEnforcementAdapter:
             if (
                 approved_operation.tool_name is None
                 or not approved_operation.effective_permissions
-                or mapped_operation != approved_operation
+                or operation_fingerprint(mapped_operation)
+                != approval_record.operation_fingerprint
             ):
                 await self._invalidate_approval(
                     approval_record, "approved_operation_changed"
@@ -688,9 +714,20 @@ class A2AEnforcementAdapter:
                 )
 
         try:
+            if (
+                approval_record is not None
+                and approval_record.context.phase == "tool_boundary"
+                and isinstance(
+                    self._tool_enforcement, ApprovalAwareToolEnforcement
+                )
+            ):
+                boundary_call = self._tool_enforcement.enforce_after_approval(
+                    tool_request, approval_record
+                )
+            else:
+                boundary_call = self._tool_enforcement.enforce(tool_request)
             boundary_result = await asyncio.wait_for(
-                self._tool_enforcement.enforce(tool_request),
-                timeout=self._tool_timeout_seconds,
+                boundary_call, timeout=self._tool_timeout_seconds
             )
             if not isinstance(boundary_result, ToolBoundaryResult):
                 raise TypeError("tool boundary returned an invalid result")
@@ -761,6 +798,28 @@ class A2AEnforcementAdapter:
                     execution_succeeded=boundary_result.execution_succeeded,
                 )
             elif tool_decision.status is DecisionStatus.HITL_REQUIRED:
+                if (
+                    approval_record is not None
+                    and approval_record.context.phase == "tool_boundary"
+                ):
+                    outcome = EnforcementOutcome(
+                        DecisionStatus.DENY,
+                        "gateway_reauthorization_requires_hitl",
+                        a2a_decision.request_id,
+                        False,
+                        False,
+                        execution_attempted=False,
+                        approval_id=approval_record.approval_id,
+                    )
+                    return self._finish(
+                        outcome,
+                        a2a_decision,
+                        tool_request=tool_request,
+                        tool_decision=tool_decision,
+                        stage="tool_boundary",
+                        trace_id=trace_id,
+                        approval_record=approval_record,
+                    )
                 pending_context = self._pending_context(
                     a2a_decision,
                     trace_id,
@@ -804,6 +863,11 @@ class A2AEnforcementAdapter:
                     False,
                     execution_attempted=boundary_result.execution_attempted,
                     execution_succeeded=boundary_result.execution_succeeded,
+                    approval_id=(
+                        approval_record.approval_id
+                        if approval_record is not None
+                        else None
+                    ),
                 )
             return self._finish(
                 outcome,
@@ -815,28 +879,54 @@ class A2AEnforcementAdapter:
                 approval_record=approval_record,
             )
 
-        outcome = EnforcementOutcome(
-            (
-                DecisionStatus.DENY
-                if boundary_result.execution_succeeded is False
-                else DecisionStatus.ALLOW
-            ),
-            (
-                "tool_execution_failed"
-                if boundary_result.execution_succeeded is False
-                else tool_decision.reason_code
-            ),
-            a2a_decision.request_id,
-            boundary_result.execution_succeeded is not False,
-            False,
-            execution_attempted=boundary_result.execution_attempted,
-            execution_succeeded=boundary_result.execution_succeeded,
-            approval_id=(
-                approval_record.approval_id
-                if approval_record is not None
-                else None
-            ),
-        )
+        if not boundary_result.execution_attempted:
+            outcome = EnforcementOutcome(
+                DecisionStatus.DENY,
+                "tool_execution_not_attempted",
+                a2a_decision.request_id,
+                False,
+                False,
+                execution_attempted=False,
+                approval_id=(
+                    approval_record.approval_id
+                    if approval_record is not None
+                    else None
+                ),
+            )
+        elif boundary_result.execution_succeeded is True:
+            outcome = EnforcementOutcome(
+                DecisionStatus.ALLOW,
+                tool_decision.reason_code,
+                a2a_decision.request_id,
+                True,
+                False,
+                execution_attempted=True,
+                execution_succeeded=True,
+                approval_id=(
+                    approval_record.approval_id
+                    if approval_record is not None
+                    else None
+                ),
+            )
+        else:
+            outcome = EnforcementOutcome(
+                DecisionStatus.DENY,
+                (
+                    "tool_execution_failed"
+                    if boundary_result.execution_succeeded is False
+                    else "tool_execution_unknown"
+                ),
+                a2a_decision.request_id,
+                False,
+                False,
+                execution_attempted=True,
+                execution_succeeded=boundary_result.execution_succeeded,
+                approval_id=(
+                    approval_record.approval_id
+                    if approval_record is not None
+                    else None
+                ),
+            )
         return self._finish(
             outcome,
             a2a_decision,
@@ -1186,6 +1276,11 @@ class A2AEnforcementAdapter:
                 a2a_decision.action if a2a_decision else None
             ),
             tool_name=tool_request.tool_name if tool_request else None,
+            risk_delta=tool_decision.risk_delta if tool_decision else None,
+            risk_classification=(
+                tool_decision.risk_classification if tool_decision else None
+            ),
+            quarantine=tool_decision.quarantine if tool_decision else None,
             delegated_scope_count=(
                 len(a2a_decision.delegated_scopes) if a2a_decision else 0
             ),
@@ -1230,6 +1325,7 @@ class A2AEnforcementAdapter:
                     else (
                         "unknown"
                         if outcome.execution_attempted is None
+                        or outcome.execution_attempted is True
                         else "not_attempted"
                     )
                 )
@@ -1307,6 +1403,11 @@ class A2AEnforcementAdapter:
                     tool_boundary_decision=(
                         tool_decision.status.value if tool_decision else None
                     ),
+                    risk_delta=tool_decision.risk_delta if tool_decision else None,
+                    risk_classification=(
+                        tool_decision.risk_classification if tool_decision else None
+                    ),
+                    quarantine=tool_decision.quarantine if tool_decision else None,
                     hitl_status=hitl_status,
                     final_execution_outcome=execution_outcome,
                     approval_id=(

@@ -81,6 +81,7 @@ def test_allowlisted_mapping_uses_fixed_tool_and_arguments(scenarios, test_now):
     assert request.arguments == {"case_id": "LM-A2A-CASE-001"}
     assert request.resource == scenario["resource"]
     assert request.delegated_scopes == frozenset(scenario["scopes"])
+    assert request.required_scopes == frozenset(scenario["scopes"])
     assert request.initiating_user_id == scenario["user_id"]
     assert request.workload_identity == (
         "spiffe://runtime-shield/workload/"

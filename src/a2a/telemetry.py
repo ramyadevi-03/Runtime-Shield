@@ -30,6 +30,9 @@ class A2ATelemetryEvent:
     a2a_policy_decision: str
     mapping_decision: str
     tool_boundary_decision: str | None
+    risk_delta: int | None
+    risk_classification: str | None
+    quarantine: bool | None
     hitl_status: str
     final_execution_outcome: str
     approval_id: str | None
@@ -58,6 +61,9 @@ class A2ATelemetryEvent:
             "a2a_policy_decision": self.a2a_policy_decision,
             "mapping_decision": self.mapping_decision,
             "tool_boundary_decision": self.tool_boundary_decision,
+            "risk_delta": self.risk_delta,
+            "risk_classification": self.risk_classification,
+            "quarantine": self.quarantine,
             "hitl_status": self.hitl_status,
             "final_execution_outcome": self.final_execution_outcome,
             "approval_id": self.approval_id,
@@ -118,6 +124,9 @@ class A2ATelemetryAdapter:
         a2a_policy_decision: str = "DENY",
         mapping_decision: str = "not_run",
         tool_boundary_decision: str | None = None,
+        risk_delta: int | None = None,
+        risk_classification: str | None = None,
+        quarantine: bool | None = None,
         hitl_status: str = "not_required",
         final_execution_outcome: str = "not_attempted",
         approval_id: str | None = None,
@@ -144,6 +153,9 @@ class A2ATelemetryAdapter:
             a2a_policy_decision=a2a_policy_decision,
             mapping_decision=mapping_decision,
             tool_boundary_decision=tool_boundary_decision,
+            risk_delta=risk_delta,
+            risk_classification=risk_classification,
+            quarantine=quarantine,
             hitl_status=hitl_status,
             final_execution_outcome=final_execution_outcome,
             approval_id=approval_id,

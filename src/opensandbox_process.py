@@ -104,6 +104,23 @@ def _provider_config(profile_name: str) -> dict[str, Any]:
         raise OpenSandboxUnavailable(
             f"OpenSandbox API key is not configured for profile {profile.name}"
         )
+    try:
+        ready_timeout = int(
+            profile_env(
+                profile,
+                "READY_TIMEOUT_SECONDS",
+                str(profile.ready_timeout_seconds),
+            )
+            or profile.ready_timeout_seconds
+        )
+    except (TypeError, ValueError) as exc:
+        raise OpenSandboxUnavailable(
+            "OPENSANDBOX_READY_TIMEOUT_SECONDS must be a number"
+        ) from exc
+    if ready_timeout < 10:
+        raise OpenSandboxUnavailable(
+            "OPENSANDBOX_READY_TIMEOUT_SECONDS must be at least 10 seconds"
+        )
 
     default_image = profile_env(
         profile,
@@ -119,6 +136,15 @@ def _provider_config(profile_name: str) -> dict[str, Any]:
         os.getenv("OPENSANDBOX_PROVIDER_SERVICE_HOST", "host.docker.internal").strip()
     )
     service_ip = os.getenv("OPENSANDBOX_PROVIDER_SERVICE_IP", "172.17.0.1").strip()
+    service_url = os.getenv(
+        "OPENSANDBOX_PROVIDER_KEYCLOAK_URL",
+        f"https://{remote_host}:8443",
+    ).strip().rstrip("/")
+    service_dns_name = urlsplit(service_url).hostname
+    if not service_dns_name:
+        raise OpenSandboxUnavailable(
+            "OPENSANDBOX_PROVIDER_KEYCLOAK_URL has no hostname"
+        )
     return {
         "profile": profile,
         "is_fallback": profile.is_fallback,
@@ -131,10 +157,8 @@ def _provider_config(profile_name: str) -> dict[str, Any]:
         "image": default_image.strip(),
         "service_host": remote_host,
         "service_ip": service_ip,
-        "service_url": os.getenv(
-            "OPENSANDBOX_PROVIDER_KEYCLOAK_URL",
-            f"https://{remote_host}:8443",
-        ).strip().rstrip("/"),
+        "service_url": service_url,
+        "service_dns_name": service_dns_name,
         "use_server_proxy": os.getenv(
             "OPENSANDBOX_PROVIDER_USE_SERVER_PROXY", "true"
         ).strip().lower() == "true",
@@ -148,13 +172,13 @@ def _provider_config(profile_name: str) -> dict[str, Any]:
             profile.timeout_seconds,
             int(os.getenv("OPENSANDBOX_PROVIDER_TIMEOUT_SECONDS", "900")),
         ),
-        "ready_timeout": profile.ready_timeout_seconds,
+        "ready_timeout": ready_timeout,
         "command_timeout": profile.command_timeout_seconds,
     }
 
 
 def _safe_exec_env(provider_name: str, env: dict[str, str], cfg: dict[str, Any]) -> dict[str, str]:
-    """Return the minimal provider environment and reject secret payloads."""
+    """Return the minimal provider environment and reject unrelated secrets."""
     forbidden = sorted(_FORBIDDEN_ENV_KEYS.intersection(env))
     if forbidden:
         raise OpenSandboxUnavailable(
@@ -181,6 +205,19 @@ def _safe_exec_env(provider_name: str, env: dict[str, str], cfg: dict[str, Any])
     clean.setdefault("KEYCLOAK_REALM", "master")
     clean.setdefault("PROVIDER_NAME", provider_name)
     clean.setdefault("LOCAL_DEV_MODE", "false")
+    if provider_name == "keycloak-provider":
+        service_ip = cfg.get("service_ip")
+        service_dns_name = cfg.get("service_dns_name")
+        if service_ip and service_dns_name:
+            clean["KEYCLOAK_CONNECT_IP"] = service_ip
+            clean["KEYCLOAK_TLS_HOSTNAME"] = service_dns_name
+        provider_client_secret = clean.get(
+            "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET"
+        )
+        if not provider_client_secret:
+            raise OpenSandboxUnavailable(
+                "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET is not configured"
+            )
     # These are paths inside the Linux sandbox, not paths on the gateway
     # host. Normalize Windows-host values before they cross the boundary.
     clean["SPIFFE_SVID_PATH"] = "/app/spire/certs/bridge.crt"

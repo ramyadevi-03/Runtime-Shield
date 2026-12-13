@@ -165,7 +165,7 @@ services:
       - RUNTIME_SHIELD_EGRESS_URL=http://credential-egress:8090
       - RUNTIME_SHIELD_EGRESS_EXECUTOR_TOKEN=${RUNTIME_SHIELD_EGRESS_EXECUTOR_TOKEN:?set RUNTIME_SHIELD_EGRESS_EXECUTOR_TOKEN}
       - RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID=${RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID:-runtime-shield-keycloak-provider}
-      - RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET=${RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET:-}
+      - RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET=${RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET:?set RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET}
       - RUNTIME_SHIELD_SANDBOX_BACKEND=${RUNTIME_SHIELD_SANDBOX_BACKEND:-opensandbox}
       - RUNTIME_SHIELD_PROVIDER_BACKEND=${RUNTIME_SHIELD_PROVIDER_BACKEND:-opensandbox}
       - OPENSANDBOX_PROVIDER_PROFILE=${OPENSANDBOX_PROVIDER_PROFILE:-standard}
@@ -192,7 +192,7 @@ services:
       - OPENSANDBOX_FORCE_PROFILE=${OPENSANDBOX_FORCE_PROFILE:-}
       - OPENSANDBOX_SANDBOX_IMAGE=${OPENSANDBOX_SANDBOX_IMAGE:-python:3.12-slim}
       - OPENSANDBOX_TIMEOUT_SECONDS=${OPENSANDBOX_TIMEOUT_SECONDS:-180}
-      - OPENSANDBOX_READY_TIMEOUT_SECONDS=${OPENSANDBOX_READY_TIMEOUT_SECONDS:-60}
+      - OPENSANDBOX_READY_TIMEOUT_SECONDS=${OPENSANDBOX_READY_TIMEOUT_SECONDS:-180}
       - OPENSANDBOX_COMMAND_TIMEOUT_SECONDS=${OPENSANDBOX_COMMAND_TIMEOUT_SECONDS:-30}
       - OPENSANDBOX_RESOURCE_CPU=${OPENSANDBOX_RESOURCE_CPU:-1}
       - OPENSANDBOX_RESOURCE_MEMORY=${OPENSANDBOX_RESOURCE_MEMORY:-512Mi}
@@ -229,14 +229,22 @@ services:
       - credential-broker-control
       - credential-egress-control
     depends_on:
-      - keycloak
-      - spire-agent
-      - opa
-      - opa-proxy
-      - mongodb
-      - opensandbox-server
-      - opensandbox-provider-image
-      - otel-collector
+      keycloak:
+        condition: service_started
+      spire-agent:
+        condition: service_started
+      opa:
+        condition: service_started
+      opa-proxy:
+        condition: service_started
+      mongodb:
+        condition: service_started
+      opensandbox-server:
+        condition: service_healthy
+      opensandbox-provider-image:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_started
     # OpenSandbox cleanup is remote and must finish before Docker sends SIGKILL.
     stop_grace_period: 90s
     restart: always
@@ -360,7 +368,7 @@ services:
       - SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./opensandbox-server.demo.toml:/etc/opensandbox/config.toml:ro
+      - ./observability/opensandbox-server.toml:/etc/opensandbox/config.toml:ro
       - opensandbox-data:/data
     ports:
       - "127.0.0.1:8091:8090"
@@ -369,6 +377,17 @@ services:
     pids_limit: 256
     mem_limit: 512m
     cpus: 0.50
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import os,urllib.request; req=urllib.request.Request('http://127.0.0.1:8090/health',
+          headers={'OPEN-SANDBOX-API-KEY': os.environ['OPENSANDBOX_SERVER_API_KEY']});
+          urllib.request.urlopen(req, timeout=2).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     networks: [default]
     restart: unless-stopped
 

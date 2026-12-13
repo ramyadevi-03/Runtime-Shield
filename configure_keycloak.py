@@ -1214,7 +1214,7 @@ def configure_keycloak_provider_client(session: KeycloakSession) -> None:
         return
 
     role_payload = []
-    for role_name in ("view-users", "query-users", "manage-users", "view-events", "view-realm"):
+    for role_name in ("view-users",):
         role_response = session.request(
             "GET",
             f"{KEYCLOAK_URL}/admin/realms/{REALM}/clients/{management['id']}/roles/{role_name}",
@@ -1222,6 +1222,35 @@ def configure_keycloak_provider_client(session: KeycloakSession) -> None:
         )
         if role_response.status_code == 200:
             role_payload.append(role_response.json())
+        else:
+            print(
+                f"[ERROR] Required Keycloak provider role '{role_name}' "
+                f"was not found: HTTP {role_response.status_code}"
+            )
+            return
+    assigned_roles = session.request(
+        "GET",
+        f"{KEYCLOAK_URL}/admin/realms/{REALM}/users/{service_account_id}/role-mappings/clients/{management['id']}",
+        timeout=10,
+    )
+    if assigned_roles.status_code == 200:
+        excess_roles = [
+            role
+            for role in assigned_roles.json()
+            if role.get("name") != "view-users"
+        ]
+        if excess_roles:
+            removed = session.request(
+                "DELETE",
+                f"{KEYCLOAK_URL}/admin/realms/{REALM}/users/{service_account_id}/role-mappings/clients/{management['id']}",
+                json=excess_roles,
+                timeout=10,
+            )
+            if removed.status_code not in (200, 204):
+                print(
+                    "[WARN] Could not remove excess Keycloak provider roles: "
+                    f"HTTP {removed.status_code}"
+                )
     if role_payload:
         mapped = session.request(
             "POST",
@@ -1232,7 +1261,7 @@ def configure_keycloak_provider_client(session: KeycloakSession) -> None:
         if mapped.status_code not in (200, 204):
             print(f"[WARN] Could not assign Keycloak provider roles: HTTP {mapped.status_code}")
         else:
-            print("[OK] Keycloak provider service account has the minimum user-query roles")
+            print("[OK] Keycloak provider service account has only the view-users role")
 
     set_key(DOTENV_PATH, "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID", client_id, quote_mode="never")
     set_key(DOTENV_PATH, "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET", provider_secret, quote_mode="never")

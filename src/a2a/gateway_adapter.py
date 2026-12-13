@@ -334,14 +334,11 @@ class GatewayToolEnforcement(ExistingToolEnforcement):
                 gateway_approval is not None
                 and policy.status is DecisionStatus.ALLOW
             )
-            if (
-                gateway_approval is not None
-                and policy.status is DecisionStatus.ALLOW
-                and (
-                    previous_approval_decision is None
-                    or not gateway_reauthorization_is_safe(
-                        previous_approval_decision, policy
-                    )
+            if gateway_approval is not None and (
+                policy.status is not DecisionStatus.ALLOW
+                or previous_approval_decision is None
+                or not gateway_reauthorization_is_safe(
+                    previous_approval_decision, policy
                 )
             ):
                 return self._result(
@@ -350,6 +347,7 @@ class GatewayToolEnforcement(ExistingToolEnforcement):
                     (
                         "gateway_reauthorization_requires_hitl"
                         if risk_requires_hitl
+                        or policy.status is DecisionStatus.HITL_REQUIRED
                         else "gateway_reauthorization_changed"
                     ),
                     attempted=False,

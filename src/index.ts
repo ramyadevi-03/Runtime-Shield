@@ -137,7 +137,7 @@ registerTools(server);
 
 
 // --- AGENT IDENTITY HARDENING (JIT TOKENS) ---
-import { verifyJitToken, verifyAuthContext, AuthContext } from "./tools/rbac.js";
+import { verifyJitToken, verifyAuthContext, AuthContext, prefetchJwks } from "./tools/rbac.js";
 import { validateAndConfinePath } from "./utils/pathConfinement.js";
 
 const TOOL_SCOPES: Record<string, string> = {
@@ -175,7 +175,11 @@ function wrapToolsWithJitVerification(serverInstance: any) {
       console.error(`🔒 [JIT Security Gateway] Intercepted tool call: '${toolName}'`);
 
       const expectedScope = TOOL_SCOPES[toolName] || `tool:${toolName}`;
-      const expectedAudience = process.env.KEYCLOAK_AUDIENCE || process.env.KEYCLOAK_CLIENT_ID || "admin-cli";
+      const strictResourceAud = process.env.RUNTIME_SHIELD_STRICT_RESOURCE_AUD === "true";
+      const expectedResource = process.env.RUNTIME_SHIELD_RESOURCE_URI;
+      const expectedAudience = (strictResourceAud && expectedResource)
+        ? expectedResource
+        : (process.env.KEYCLOAK_AUDIENCE || process.env.KEYCLOAK_CLIENT_ID || "runtime-shield-jit");
       const requiredRole = TOOL_ROLE_POLICY[toolName]; // could be admin or undefined
 
       let token: string | undefined = undefined;
@@ -226,9 +230,11 @@ function wrapToolsWithJitVerification(serverInstance: any) {
         if (authContext) {
           authContext.requiredScope = expectedScope;
           authContext.requiredRole = requiredRole;
+          authContext.expectedResource = authContext.expectedResource || expectedResource;
+          authContext.expectedTool = authContext.expectedTool || toolName;
           decoded = await verifyAuthContext(authContext);
         } else {
-          decoded = await verifyJitToken(token, expectedScope, expectedAudience, requiredRole);
+          decoded = await verifyJitToken(token, expectedScope, expectedAudience, requiredRole, expectedResource, toolName);
         }
         console.error(`✅ [JIT Security Gateway] JIT Token verified successfully for user: ${decoded.preferred_username || decoded.sub}`);
       } catch (err: any) {
@@ -255,6 +261,9 @@ async function main() {
         process.exit(1);
     }
     console.error(`✅ SPIFFE Verification Active: Trusted Workload SVID verified: ${attestation.spiffe_id}`);
+
+    // Pre-fetch Keycloak JWKS before locking down runtime networking
+    await prefetchJwks().catch(err => console.error(`⚠️ [JIT Security Gateway] JWKS prefetch failed: ${err.message}`));
 
     // Lock down child processes and networking now that SPIFFE attestation is complete
     applyNodeRuntimeContainment();

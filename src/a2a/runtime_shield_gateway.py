@@ -644,8 +644,10 @@ class RuntimeShieldGatewayPolicyRiskEvaluator:
             if approval_record is not None:
                 with self._state_lock:
                     expected = self._pending_decisions.pop(key, None)
-                if expected is None or not gateway_reauthorization_is_safe(
-                    expected, decision
+                if (
+                    expected is None
+                    or expected.status is not DecisionStatus.HITL_REQUIRED
+                    or not gateway_reauthorization_is_safe(expected, decision)
                 ):
                     return self._with_status(
                         decision,

@@ -372,6 +372,42 @@ mcp_processes = {}
 mcp_remote_clients = {}
 tool_map = {}
 scope_map = {}
+provider_resource_map = {}
+provider_spiffe_map = {}
+
+def _load_provider_metadata_maps() -> None:
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        for name, p_cfg in (cfg.get("mcp_servers") or {}).items():
+            if not isinstance(p_cfg, dict):
+                continue
+            if isinstance(p_cfg.get("resource"), str):
+                provider_resource_map[name] = p_cfg["resource"]
+            if isinstance(p_cfg.get("spiffe_id"), str):
+                provider_spiffe_map[name] = p_cfg["spiffe_id"]
+    except Exception:
+        pass
+
+def get_provider_resource(provider_name: str | None) -> str | None:
+    """Return the configured RFC 8707 resource URI for a provider, if any."""
+    if not provider_name:
+        return None
+    if provider_name not in provider_resource_map:
+        _load_provider_metadata_maps()
+    return provider_resource_map.get(provider_name)
+
+def get_provider_spiffe_id(provider_name: str | None) -> str:
+    """Return the distinct SPIFFE workload ID for a provider/logical agent."""
+    from src.spiffe_identity import resolve_workload_spiffe_id
+
+    if not provider_spiffe_map:
+        _load_provider_metadata_maps()
+    return resolve_workload_spiffe_id(
+        provider_name,
+        provider_spiffe_map,
+        default_bridge_id=os.getenv("SPIFFE_BRIDGE_ID", "spiffe://runtime-shield/bridge"),
+    )
 pending_tool_futures = {}  # req_id -> asyncio.Future
 pending_approvals = {}     # req_id -> dict with asyncio.Event
 approval_login_attempts = {}
@@ -2027,9 +2063,12 @@ def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
             provider_env[key] = os.environ[key]
         elif key.upper() in os.environ:
             provider_env[key] = os.environ[key.upper()]
+    workload_spiffe_id = registration.get("spiffe_id") or get_provider_spiffe_id(provider)
     provider_env.update(
         {
             "SPIFFE_ENABLED": "true" if spiffe_cfg["enabled"] else "false",
+            "SPIFFE_EXPECTED_ID": workload_spiffe_id,
+            "SPIFFE_WORKLOAD_ID": workload_spiffe_id,
             "RUNTIME_ROLE": DEFAULT_ROLE,
             "PROVIDER_NAME": provider,
             "LOCAL_DEV_MODE": os.getenv("LOCAL_DEV_MODE", "false"),
@@ -2070,6 +2109,9 @@ def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
             "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID",
             "runtime-shield-keycloak-provider",
         )
+        resource_uri = registration.get("resource") or get_provider_resource(provider)
+        if resource_uri:
+            provider_env["RUNTIME_SHIELD_RESOURCE_URI"] = resource_uri
     elif provider == "filesystem-provider":
         # The filesystem provider needs public JIT verification settings only.
         for key in (
@@ -2078,6 +2120,12 @@ def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
             "KEYCLOAK_ISSUER_URL",
             "KEYCLOAK_CLIENT_ID",
         ):
+            value = os.getenv(key)
+            if value is not None:
+                provider_env[key] = value
+        resource_uri = registration.get("resource") or get_provider_resource(provider)
+        if resource_uri:
+            provider_env["RUNTIME_SHIELD_RESOURCE_URI"] = resource_uri
             value = os.getenv(key)
             if value is not None:
                 provider_env[key] = value
@@ -2368,10 +2416,10 @@ def decode_header_cert(cert_val: str) -> str:
     return cert_val
 
 
-def get_spiffe_headers(incoming_headers: dict = None) -> dict:
+def get_spiffe_headers(incoming_headers: dict = None, target_spiffe_id: str | None = None) -> dict:
     import urllib.parse
     headers = {}
-    spiffe_id = os.getenv("SPIFFE_BRIDGE_ID", "spiffe://runtime-shield/bridge")
+    spiffe_id = target_spiffe_id or os.getenv("SPIFFE_BRIDGE_ID", "spiffe://runtime-shield/bridge")
     cert_pem = None
 
     # Outbound calls use this gateway's identity, not the inbound caller's identity.
@@ -2993,17 +3041,43 @@ class JITTokenManager:
         self.client_id = client_id
         self.client_secret = client_secret
 
-    def exchange_token(self, user_token, required_scope, target_provider):
+    def exchange_token(
+        self,
+        user_token,
+        required_scope,
+        target_provider,
+        *,
+        target_resource=None,
+        tool_name=None,
+        authorization_details=None,
+    ):
         """
         Exchanges a broad user token for a short-lived, downscoped JIT token.
-        Implements RFC 8693 (Token Exchange).
+        Implements RFC 8693 (Token Exchange), RFC 8707 (Resource Indicators),
+        and RFC 9396 (Rich Authorization Requests).
         """
         if not required_scope:
             raise RuntimeError("Provider scope is not configured")
-        expected_workload = os.getenv("RUNTIME_SHIELD_JIT_WORKLOAD_ID", "spiffe://runtime-shield/bridge")
-        log(f"🔄 JIT: Exchanging user token for downscoped '{required_scope}' token (Audience: {self.client_id})")
-        
-        # 2. Standard RFC 8693 request body parameters for Keycloak
+        from src.jit_validation import (
+            build_tool_authorization_detail,
+            is_valid_resource_indicator,
+            validate_jit_claims,
+        )
+
+        per_agent_spiffe = os.getenv("RUNTIME_SHIELD_PER_AGENT_SPIFFE", "false").lower() == "true"
+        expected_workload = os.getenv("RUNTIME_SHIELD_JIT_WORKLOAD_ID") or (
+            get_provider_spiffe_id(target_provider) if per_agent_spiffe else "spiffe://runtime-shield/bridge"
+        )
+        resource_uri = target_resource or get_provider_resource(target_provider)
+        if resource_uri and not is_valid_resource_indicator(resource_uri):
+            raise RuntimeError(f"Invalid RFC 8707 resource indicator for provider {target_provider!r}")
+
+        log(
+            f"🔄 JIT: Exchanging user token for downscoped '{required_scope}' token "
+            f"(Audience: {self.client_id}, Resource: {resource_uri or 'none'})"
+        )
+
+        # Standard RFC 8693 request body parameters for Keycloak
         data = {
             "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
             "subject_token": user_token,
@@ -3012,32 +3086,44 @@ class JITTokenManager:
             "scope": required_scope,
             "audience": self.client_id,
         }
-        
+        if resource_uri:
+            data["resource"] = resource_uri
+
+        rar_payload = authorization_details
+        if rar_payload is None and tool_name and os.getenv("RUNTIME_SHIELD_ENABLE_RAR", "false").lower() == "true":
+            rar_payload = [build_tool_authorization_detail(tool_name, resource=resource_uri)]
+        if rar_payload is not None:
+            data["authorization_details"] = json.dumps(rar_payload)
+
         try:
             resp = requests.post(
-                self.url, 
-                data=data, 
+                self.url,
+                data=data,
                 auth=(self.client_id, self.client_secret),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 timeout=5,
                 verify=os.getenv("KEYCLOAK_CA_BUNDLE") or True,
             )
-            
+
             if resp.status_code == 200:
                 token_data = resp.json()
                 jit_token = token_data.get("access_token")
                 if jit_token:
                     claims = verifier.verify(jit_token)
                     now = time.time()
-                    from src.jit_validation import validate_jit_claims
                     issuer_base = os.getenv("KEYCLOAK_ISSUER_URL", os.getenv("KEYCLOAK_URL", "http://keycloak:8080")).rstrip("/")
                     expected_issuer = f"{issuer_base}/realms/{os.getenv('KEYCLOAK_REALM', 'master')}"
+                    strict_resource_aud = os.getenv("RUNTIME_SHIELD_STRICT_RESOURCE_AUD", "false").lower() == "true"
+                    require_rar = os.getenv("RUNTIME_SHIELD_REQUIRE_RAR", "false").lower() == "true"
                     if not validate_jit_claims(
                         claims,
                         expected_issuer=expected_issuer,
-                        expected_audience=self.client_id,
+                        expected_audience=resource_uri if (strict_resource_aud and resource_uri) else self.client_id,
                         required_scope=required_scope,
                         expected_workload=expected_workload,
+                        expected_resource=resource_uri if (strict_resource_aud and resource_uri) else None,
+                        expected_tool=tool_name,
+                        require_authorization_details=require_rar,
                         now=now,
                     ):
                         raise RuntimeError("Exchanged token claims do not match the requested provider context")
@@ -7987,7 +8073,12 @@ async def execute_tool_proxy(request: Request):
     # token is fresh and cannot outlive a denied or timed-out approval.
     if provider_name:
         try:
-            jit_token = jit_manager.exchange_token(token_to_exchange, required_scope, provider_name)
+            jit_token = jit_manager.exchange_token(
+                token_to_exchange,
+                required_scope,
+                provider_name,
+                tool_name=tool_name,
+            )
         except Exception:
             log(f"JIT exchange rejected for provider {provider_name!r}; execution denied.")
             return JSONResponse(status_code=403, content={"error": "Provider authorization failed."})
@@ -10221,7 +10312,12 @@ setInterval(() => {
                                 provider_name = tool_map.get(tool_name, "unknown")
                                 try:
                                     log(f"🔄 JIT Dynamic Scope: Requesting scope '{required_scope}' for tool '{tool_name}'")
-                                    jit_token = jit_manager.exchange_token(user_token, required_scope, provider_name)
+                                    jit_token = jit_manager.exchange_token(
+                                        user_token,
+                                        required_scope,
+                                        provider_name,
+                                        tool_name=tool_name,
+                                    )
                                     log(f"✅ JIT token issued for tool '{tool_name}'")
                                 except Exception as ex:
                                     reason = f"JIT token exchange failed; tool execution denied: {ex}"

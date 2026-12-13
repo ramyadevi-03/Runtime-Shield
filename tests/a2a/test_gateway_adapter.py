@@ -1054,3 +1054,35 @@ def test_expired_constrained_request_never_reaches_gateway_policy(
     assert outcome.reason_code == "delegation_expired"
     assert policy_risk.requests == []
     assert executor.requests == []
+
+
+def test_reauthorization_hitl_required_denies_instead_of_looping(
+    scenarios, test_now, opa_evaluator
+):
+    scenario = scenarios["scenario_a_allow"]
+    gateway, _, executor = build_gateway(
+        scenario,
+        test_now,
+        [
+            gateway_decision(scenario, DecisionStatus.HITL_REQUIRED),
+            gateway_decision(scenario, DecisionStatus.HITL_REQUIRED),
+        ],
+    )
+    workflow = build_approval_workflow(test_now)
+    adapter, _ = build_adapter(
+        scenario,
+        test_now,
+        opa_evaluator,
+        gateway,
+        approval_workflow=workflow,
+        clock=FixedClock(test_now),
+    )
+    payload = make_request(scenario, test_now)
+    pending = invoke(adapter, payload)
+    approve(workflow, pending.approval_id)
+
+    resumed = asyncio.run(adapter.resume(TEST_TOKEN, payload, pending.approval_id))
+
+    assert resumed.status is DecisionStatus.DENY
+    assert resumed.reason_code == "gateway_reauthorization_requires_hitl"
+    assert executor.requests == []

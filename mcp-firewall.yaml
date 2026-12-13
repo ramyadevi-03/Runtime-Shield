@@ -86,6 +86,8 @@ threat_feed:
 # Tool Registry and MCP Server Routing
 mcp_servers:
   filesystem-provider:
+    resource: "https://mcp.runtime-shield.internal/filesystem-provider"
+    spiffe_id: "spiffe://runtime-shield/workload/filesystem-provider"
     command: "node"
     args: ["./dist/index.js", "."]
     tools:
@@ -103,6 +105,8 @@ mcp_servers:
         scope: "tool:admin_internal"
   
   keycloak-provider:
+    resource: "https://mcp.runtime-shield.internal/keycloak-provider"
+    spiffe_id: "spiffe://runtime-shield/workload/keycloak-provider"
     command: "node"
     args: ["./dist/index.js"]
     tools:
@@ -124,6 +128,8 @@ mcp_servers:
         scope: "tool:keycloak_report"
 
   database-provider:
+    resource: "https://mcp.runtime-shield.internal/database-provider"
+    spiffe_id: "spiffe://runtime-shield/workload/database-provider"
     command: "python"
     args: ["-u", "./database_mcp.py"]
     tools:
@@ -133,6 +139,8 @@ mcp_servers:
         scope: "tool:keycloak_read"
 
   scanner-provider:
+    resource: "https://mcp.runtime-shield.internal/scanner-provider"
+    spiffe_id: "spiffe://runtime-shield/workload/scanner-provider"
     command: "python"
     args: ["-u", "./scanner_mcp.py"]
     tools:
@@ -142,6 +150,8 @@ mcp_servers:
         scope: "tool:keycloak_read"
 
   system-monitor-provider:
+    resource: "https://mcp.runtime-shield.internal/system-monitor-provider"
+    spiffe_id: "spiffe://runtime-shield/workload/system-monitor-provider"
     command: "python"
     args: ["-u", "./system_monitor_mcp.py"]
     tools:

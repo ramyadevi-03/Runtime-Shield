@@ -409,6 +409,7 @@ def configure_jit_exchange_client(session: KeycloakSession):
     """
     jit_client_id_name = "runtime-shield-jit"
     source_client_ids = list(dict.fromkeys([
+        "admin-cli",
         "runtime-shield-cli",
         os.getenv("OPENID_CLIENT_ID", "runtime-shield-librechat"),
         os.getenv("RUNTIME_SHIELD_MCP_CLIENT_ID", "runtime-shield-hitl"),
@@ -667,6 +668,7 @@ def configure_jit_exchange_client(session: KeycloakSession):
                 existing_mapper
                 and existing_mapper.get("config", {}).get("included.client.audience")
                 == jit_client_id_name
+                and existing_mapper.get("config", {}).get("lightweight.claim") == "true"
             ):
                 print(f"[INFO] 'jit-audience' mapper already exists on '{source_client_id_name}', skipping")
                 continue
@@ -678,10 +680,12 @@ def configure_jit_exchange_client(session: KeycloakSession):
                 "config": {
                     "included.client.audience": jit_client_id_name,
                     "id.token.claim": "false",
-                    "access.token.claim": "true"
+                    "access.token.claim": "true",
+                    "lightweight.claim": "true",
                 }
             }
             if existing_mapper:
+                mapper_data["id"] = existing_mapper["id"]
                 mapper_url = f"{mappers_url}/{existing_mapper['id']}"
                 r = session.request("PUT", mapper_url, json=mapper_data, timeout=10)
             else:

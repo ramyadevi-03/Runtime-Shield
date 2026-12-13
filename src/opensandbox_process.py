@@ -185,10 +185,23 @@ def _safe_exec_env(provider_name: str, env: dict[str, str], cfg: dict[str, Any])
     # host. Normalize Windows-host values before they cross the boundary.
     clean["SPIFFE_SVID_PATH"] = "/app/spire/certs/bridge.crt"
     clean["SPIFFE_BUNDLE_PATH"] = "/app/spire/certs/ca.crt"
+    clean["SPIFFE_EXPECTED_ID"] = "spiffe://runtime-shield/bridge"
     if provider_name == "database-provider":
         clean["RUNTIME_SHIELD_DB_PATH"] = "/tmp/runtime-shield/transactions.db"
-    if provider_name == "keycloak-provider":
-        clean["NODE_EXTRA_CA_CERTS"] = "/app/keycloak-tls/root-ca.pem"
+    clean["NODE_EXTRA_CA_CERTS"] = "/app/keycloak-tls/root-ca.pem"
+    if "RUNTIME_SHIELD_JWKS_JSON" not in clean:
+        jwks_url = os.getenv("KEYCLOAK_JWKS_URL", "").strip()
+        if jwks_url:
+            try:
+                jwks_resp = httpx.get(
+                    jwks_url,
+                    verify=os.getenv("KEYCLOAK_CA_BUNDLE") or True,
+                    timeout=2.0,
+                )
+                if jwks_resp.status_code == 200 and jwks_resp.json().get("keys"):
+                    clean["RUNTIME_SHIELD_JWKS_JSON"] = jwks_resp.text
+            except Exception:
+                pass
     clean.pop("SPIRE_AGENT_SOCKET", None)
     clean["PYTHONUNBUFFERED"] = "1"
     clean["HOME"] = "/tmp"

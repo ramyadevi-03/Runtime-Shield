@@ -505,6 +505,8 @@ class GatewayToolRequestHandler:
             current.status in {DecisionStatus.ALLOW, DecisionStatus.HITL_REQUIRED}
             and old_policy.get("allow") is True
             and new_policy.get("allow") is True
+            and isinstance(old_id, str)
+            and bool(old_id)
             and old_id == new_id
             and current.argument_fingerprint == previous.argument_fingerprint
             and current.context_fingerprint == previous.context_fingerprint

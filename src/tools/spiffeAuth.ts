@@ -1,7 +1,23 @@
 import fs from "fs";
-import net from "net";
+import crypto from "crypto";
 import path from "path";
 import { execSync } from "child_process";
+
+export function resolveExpectedSpiffeId(): string {
+    if (process.env.SPIFFE_EXPECTED_ID) {
+        return process.env.SPIFFE_EXPECTED_ID;
+    }
+    if (process.env.SPIFFE_WORKLOAD_ID) {
+        return process.env.SPIFFE_WORKLOAD_ID;
+    }
+    if (process.env.PROVIDER_NAME) {
+        const sanitized = process.env.PROVIDER_NAME.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+        if (sanitized) {
+            return `spiffe://runtime-shield/workload/${sanitized}`;
+        }
+    }
+    return "spiffe://runtime-shield/keycloak-mcp";
+}
 
 /**
  * Verify SPIFFE identity by communicating with the SPIRE agent
@@ -15,7 +31,7 @@ export async function verifySpiffeIdentity(): Promise<{
     const bundlePath = process.env.SPIFFE_BUNDLE_PATH || "";
     const svidPath = process.env.SPIFFE_SVID_PATH || "";
     const isStrict = process.env.SPIFFE_ENABLED === "true" && process.env.LOCAL_DEV_MODE !== "true";
-    const expectedId = "spiffe://runtime-shield/keycloak-mcp";
+    const expectedId = resolveExpectedSpiffeId();
 
     // 1. Try Live Attestation dynamically via SPIRE Agent container CLI (UID 1003)
     try {
@@ -54,11 +70,19 @@ export async function verifySpiffeIdentity(): Promise<{
             const svidData = fs.readFileSync(svidPath);
             const spiffeId = extractSpiffeIdFromCert(svidData);
             if (spiffeId) {
+                if (spiffeId !== expectedId) {
+                    return {
+                        valid: false,
+                        error: `Local SVID SPIFFE ID '${spiffeId}' does not match expected workload '${expectedId}'`
+                    };
+                }
                 if (bundlePath && fs.existsSync(bundlePath)) {
                     const isValid = await validateSVIDAgainstBundle(svidData, bundlePath);
                     if (!isValid) {
-                        return { valid: false, error: "Local SVID failed validation against trust bundle" };
+                        return { valid: false, error: "Local SVID failed cryptographic X.509 validation against trust bundle" };
                     }
+                } else if (isStrict) {
+                    return { valid: false, error: "SPIFFE trust bundle is required in strict mode" };
                 }
                 console.error(`✅ SPIFFE Workload Identity Verified (Local SVID Disk): ${spiffeId}`);
                 console.error(`SPIFFE_SOURCE=local_svid`);
@@ -88,15 +112,43 @@ export async function verifySpiffeIdentity(): Promise<{
     };
 }
 function extractSpiffeIdFromCert(certData: Buffer): string | null {
-    const certStr = certData.toString("utf8");
-    const spiffeMatch = certStr.match(/spiffe:\/\/[^\s"<>]+/);
-    return spiffeMatch ? spiffeMatch[0] : (process.env.SPIFFE_BRIDGE_ID || null);
+    try {
+        const cert = new crypto.X509Certificate(certData);
+        const san = cert.subjectAltName || "";
+        for (const entry of san.split(",")) {
+            const trimmed = entry.trim();
+            if (trimmed.startsWith("URI:spiffe://")) {
+                return trimmed.slice(4);
+            }
+        }
+    } catch {
+        return null;
+    }
+    return null;
 }
 
 async function validateSVIDAgainstBundle(svidData: Buffer, bundlePath: string): Promise<boolean> {
     if (!fs.existsSync(bundlePath)) return false;
-    const bundleData = fs.readFileSync(bundlePath, "utf8");
-    return bundleData.includes("-----BEGIN CERTIFICATE");
+    try {
+        const leaf = new crypto.X509Certificate(svidData);
+        const now = Date.now();
+        const validFrom = Date.parse(leaf.validFrom);
+        const validTo = Date.parse(leaf.validTo);
+        if (Number.isNaN(validFrom) || Number.isNaN(validTo) || now < validFrom || now > validTo) {
+            return false;
+        }
+        const bundlePem = fs.readFileSync(bundlePath, "utf8");
+        const pemBlocks = bundlePem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+        for (const block of pemBlocks) {
+            const caCert = new crypto.X509Certificate(block);
+            if (leaf.checkIssued(caCert) && leaf.verify(caCert.publicKey)) {
+                return true;
+            }
+        }
+        return false;
+    } catch {
+        return false;
+    }
 }
 
 export default function verifySpiffeIdentitySync(): boolean {

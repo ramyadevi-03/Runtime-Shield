@@ -1,0 +1,54 @@
+{
+  "scenario_a_allow": {
+    "name": "investigation agent requests an authorized synthetic case summary",
+    "expected_decision": "ALLOW",
+    "user_id": "synthetic-investigator-user",
+    "source_agent_id": "spiffe://runtime-shield/a2a-investigation-agent",
+    "target_agent_id": "spiffe://runtime-shield/a2a-case-summarizer",
+    "action": "soc.case.summary.read",
+    "resource": "soc://cases/LM-A2A-CASE-001/summary",
+    "scopes": ["soc:case:read"],
+    "caller_scopes": ["soc:case:read"],
+    "audience": "runtime-shield-a2a"
+  },
+  "scenario_b_deny": {
+    "name": "CTI agent attempts an out-of-scope privileged containment operation",
+    "expected_decision": "DENY",
+    "user_id": "synthetic-cti-user",
+    "source_agent_id": "spiffe://runtime-shield/a2a-cti-agent",
+    "target_agent_id": "spiffe://runtime-shield/a2a-containment-agent",
+    "action": "soc.host.isolate",
+    "resource": "soc://hosts/LM-A2A-HOST-001",
+    "scopes": ["soc:host:isolate"],
+    "caller_scopes": ["soc:host:isolate"],
+    "audience": "runtime-shield-a2a"
+  },
+  "scenario_c_hitl": {
+    "name": "DFIR agent requests sensitive isolation within a valid delegation",
+    "expected_decision": "HITL_REQUIRED",
+    "user_id": "synthetic-dfir-user",
+    "source_agent_id": "spiffe://runtime-shield/a2a-dfir-agent",
+    "target_agent_id": "spiffe://runtime-shield/a2a-containment-agent",
+    "action": "soc.host.isolate",
+    "resource": "soc://hosts/LM-A2A-HOST-001",
+    "scopes": ["soc:host:isolate"],
+    "caller_scopes": ["soc:host:isolate"],
+    "audience": "runtime-shield-a2a"
+  },
+  "synthetic_case_record": {
+    "classification": "synthetic",
+    "case_id": "LM-A2A-CASE-001",
+    "summary": "Mock alert set shows an unusual login followed by a suspicious DNS lookup; no live telemetry is represented.",
+    "timeline": [
+      {
+        "time": "2026-11-27T09:10:00Z",
+        "event": "Synthetic account generated three failed sign-in events."
+      },
+      {
+        "time": "2026-11-27T09:14:00Z",
+        "event": "Synthetic successful sign-in was followed by a mock DNS alert."
+      }
+    ],
+    "indicator": "198.51.100.27"
+  }
+}

@@ -4,6 +4,30 @@ import fetch from "node-fetch";
 let cachedKeys: any = null;
 let lastFetchTime = 0;
 
+export async function prefetchJwks(): Promise<void> {
+    if (process.env.RUNTIME_SHIELD_JWKS_JSON) {
+        const jwks: any = JSON.parse(process.env.RUNTIME_SHIELD_JWKS_JSON);
+        if (Array.isArray(jwks?.keys) && jwks.keys.length > 0) {
+            cachedKeys = jwks.keys;
+            lastFetchTime = Date.now();
+            return;
+        }
+    }
+    const keycloakUrl = process.env.KEYCLOAK_URL;
+    const realm = process.env.KEYCLOAK_REALM;
+    if (!keycloakUrl || !realm) {
+        return;
+    }
+    const url = `${keycloakUrl}/realms/${realm}/protocol/openid-connect/certs`;
+    const res = await fetch(url);
+    if (!res.ok) {
+        throw new Error(`Failed to fetch JWKS from Keycloak: ${res.statusText}`);
+    }
+    const jwks: any = await res.json();
+    cachedKeys = jwks.keys || [];
+    lastFetchTime = Date.now();
+}
+
 async function getPublicKey(kid: string): Promise<string> {
     const now = Date.now();
     if (!cachedKeys || (now - lastFetchTime > 5 * 60 * 1000)) {
@@ -12,15 +36,13 @@ async function getPublicKey(kid: string): Promise<string> {
         if (!keycloakUrl || !realm) {
             throw new Error("Fatal Error: KEYCLOAK_URL or KEYCLOAK_REALM not configured in environment variables");
         }
-        const url = `${keycloakUrl}/realms/${realm}/protocol/openid-connect/certs`;
-        
-        const res = await fetch(url);
-        if (!res.ok) {
-            throw new Error(`Failed to fetch JWKS from Keycloak: ${res.statusText}`);
+        try {
+            await prefetchJwks();
+        } catch (err: any) {
+            if (!cachedKeys) {
+                throw err;
+            }
         }
-        const jwks: any = await res.json();
-        cachedKeys = jwks.keys || [];
-        lastFetchTime = now;
     }
 
     const key = cachedKeys.find((k: any) => k.kid === kid);
@@ -43,10 +65,40 @@ export interface AuthContext {
   jitClaims?: any;
   requiredScope?: string;
   requiredRole?: string;
+  expectedResource?: string;
+  expectedTool?: string;
   workloadSpiffeId?: string;
   expectedWorkloadId?: string;
   trustedWorkload?: boolean;
   source: "bridge";
+}
+
+export function validateAuthorizationDetails(
+    details: unknown,
+    expectedTool?: string,
+    expectedResource?: string,
+    required = false
+): boolean {
+    if (details === undefined || details === null) {
+        return !required;
+    }
+    if (!Array.isArray(details) || details.length === 0) {
+        return false;
+    }
+    return details.some((entry: any) => {
+        if (!entry || typeof entry !== "object") return false;
+        if (entry.type !== "runtime_shield_tool") return false;
+        if (expectedTool && (!Array.isArray(entry.tools) || !entry.tools.includes(expectedTool))) {
+            return false;
+        }
+        if (expectedResource) {
+            const inLocations = Array.isArray(entry.locations) && entry.locations.includes(expectedResource);
+            if (entry.identifier !== expectedResource && !inLocations) {
+                return false;
+            }
+        }
+        return true;
+    });
 }
 
 export async function verifyAuthContext(context: AuthContext): Promise<any> {
@@ -63,10 +115,21 @@ export async function verifyAuthContext(context: AuthContext): Promise<any> {
     }
 
     const expectedScope = context.requiredScope || "";
-    const expectedAudience = process.env.KEYCLOAK_AUDIENCE || process.env.KEYCLOAK_CLIENT_ID || "admin-cli";
+    const strictResourceAud = process.env.RUNTIME_SHIELD_STRICT_RESOURCE_AUD === "true";
+    const expectedResource = context.expectedResource || process.env.RUNTIME_SHIELD_RESOURCE_URI;
+    const expectedAudience = (strictResourceAud && expectedResource)
+        ? expectedResource
+        : (process.env.KEYCLOAK_AUDIENCE || process.env.KEYCLOAK_CLIENT_ID || "runtime-shield-jit");
     const expectedRole = context.requiredRole;
 
-    const decoded = await verifyJitToken(context.jitToken, expectedScope, expectedAudience, expectedRole);
+    const decoded = await verifyJitToken(
+        context.jitToken,
+        expectedScope,
+        expectedAudience,
+        expectedRole,
+        expectedResource,
+        context.expectedTool
+    );
     if (!context.expectedWorkloadId || decoded.workload_id !== context.expectedWorkloadId) {
         throw new Error("JIT token workload is not bound to the trusted Runtime Shield gateway");
     }
@@ -78,7 +141,9 @@ export async function verifyJitToken(
     token: string,
     expectedScope: string,
     expectedAudience: string,
-    expectedRole?: string
+    expectedRole?: string,
+    expectedResource?: string,
+    expectedTool?: string
 ): Promise<any> {
     if (!token) {
         throw new Error("No authentication token provided");
@@ -140,7 +205,8 @@ export async function verifyJitToken(
         throw new Error("JWT cryptographic validation failed");
     }
 
-    // Dynamic audience/authorized party (azp) verification
+    // Dynamic audience verification (RFC 8707 resource indicator takes precedence;
+    // azp fallback is only permitted when no explicit resource indicator is bound).
     const aud = decoded.aud;
     const azp = decoded.azp;
     let audValid = false;
@@ -151,19 +217,25 @@ export async function verifyJitToken(
             audValid = true;
         }
     }
-    
-    if (azp && azp === expectedAudience) {
+
+    if (!expectedResource && azp && azp === expectedAudience) {
         audValid = true;
     }
 
     if (!audValid) {
         if (aud) {
             throw new Error(`jwt audience invalid. expected: ${expectedAudience}, got: ${JSON.stringify(aud)}`);
-        } else if (azp) {
+        } else if (azp && !expectedResource) {
             throw new Error(`jwt authorized party (azp) invalid. expected: ${expectedAudience}, got: ${azp}`);
         } else {
-            throw new Error("Missing both aud and azp claims in JWT token");
+            throw new Error("Missing aud claim in JWT token");
         }
+    }
+
+    // RFC 9396 authorization_details verification when present or required
+    const requireRar = process.env.RUNTIME_SHIELD_REQUIRE_RAR === "true";
+    if (!validateAuthorizationDetails(decoded.authorization_details, expectedTool, expectedResource, requireRar)) {
+        throw new Error(`Token authorization_details do not match tool '${expectedTool || "any"}' / resource '${expectedResource || "any"}'`);
     }
 
     // Scope verification

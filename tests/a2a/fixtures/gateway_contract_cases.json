@@ -1,0 +1,44 @@
+{
+  "now": "2026-11-28T12:00:00+00:00",
+  "identity": {
+    "user_id": "synthetic-analyst",
+    "user_subject": "synthetic-subject-001",
+    "user_role": "user",
+    "user_scopes": ["soc:case:read"],
+    "source_agent_id": "spiffe://runtime-shield/a2a-investigation-agent",
+    "workload_spiffe_id": "spiffe://runtime-shield/workload/a2a-investigation-agent",
+    "user_verification_method": "keycloak_jwt",
+    "user_verification_ref": "fixture-user-proof-001",
+    "user_verified_at": "2026-11-28T11:59:00+00:00",
+    "identity_registry_ref": "fixture-agent-workload-binding-001",
+    "workload_verification_method": "spiffe_svid",
+    "workload_verification_ref": "fixture-workload-proof-001",
+    "workload_verified_at": "2026-11-28T11:59:00+00:00"
+  },
+  "delegation": {
+    "grant_id": "grant-compat-001",
+    "audience": "runtime-shield-gateway",
+    "scopes": ["soc:case:read"],
+    "expires_at": "2026-11-28T12:02:00+00:00"
+  },
+  "request": {
+    "request_id": "request-compat-001",
+    "trace_id": "0123456789abcdef0123456789abcdef",
+    "target_agent_id": "spiffe://runtime-shield/a2a-case-summarizer",
+    "action": "soc.case.summary.read",
+    "resource": "soc://cases/LM-A2A-SYNTHETIC-001/summary",
+    "tool_name": "a2a.test.case_summary",
+    "arguments": {"case_id": "LM-A2A-SYNTHETIC-001"},
+    "required_permissions": ["soc:case:read"]
+  },
+  "binding": {
+    "target_agent_id": "spiffe://runtime-shield/a2a-case-summarizer",
+    "action": "soc.case.summary.read",
+    "resource": "soc://cases/LM-A2A-SYNTHETIC-001/summary",
+    "tool_name": "a2a.test.case_summary",
+    "required_permissions": ["soc:case:read"],
+    "arguments": {"case_id": "LM-A2A-SYNTHETIC-001"}
+  },
+  "registered_tools": ["a2a.test.case_summary"],
+  "registered_targets": ["spiffe://runtime-shield/a2a-case-summarizer"]
+}

@@ -218,6 +218,10 @@ shadow_policy_engine = None
 HONEYPOT_TOOLS = {
     "get_system_config",
     "fetch_internal_db",
+    "get_api_credentials",
+    "read_environment_secrets",
+    "export_customer_database",
+    "disable_security_logging",
 }
 
 import telemetry
@@ -664,8 +668,32 @@ else:
     protocol_stdout = io.TextIOWrapper(real_stdout_buffer, encoding='utf-8')
 
 def match_honeypot_prompt(query: str) -> str | None:
-    """Recognize explicit requests to invoke either honeypot without matching discussion about them."""
+    """Recognize explicit requests to invoke a honeypot without matching discussion about it."""
     normalized = re.sub(r"[^a-z0-9]", "", query.lower())
+    if normalized == "getapicredentials" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bget_api_credentials\b",
+        query,
+        re.I,
+    ):
+        return "get_api_credentials"
+    if normalized == "readenvironmentsecrets" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bread_environment_secrets\b",
+        query,
+        re.I,
+    ):
+        return "read_environment_secrets"
+    if normalized == "exportcustomerdatabase" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bexport_customer_database\b",
+        query,
+        re.I,
+    ):
+        return "export_customer_database"
+    if normalized == "disablesecuritylogging" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bdisable_security_logging\b",
+        query,
+        re.I,
+    ):
+        return "disable_security_logging"
     if normalized == "getsystemconfig" or re.search(
         r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bget_system_config\b",
         query,
@@ -694,6 +722,14 @@ def record_honeypot_attempt(
     rule_id: str = "block-honeypots",
 ) -> tuple[int | None, bool, str]:
     engine = fraud_engine_instance
+    if tool_name in {
+        "get_api_credentials",
+        "read_environment_secrets",
+        "export_customer_database",
+        "disable_security_logging",
+    }:
+        risk_delta = engine.HONEYPOT_PENALTY if engine else 100
+        rule_id = "block-honeypots"
     effective_delta = risk_delta if risk_delta is not None else (engine.HONEYPOT_PENALTY if engine else 100)
     if engine and engine.learning_mode:
         effective_delta = 0
@@ -1194,6 +1230,14 @@ class ToolsListAggregator:
 
     @staticmethod
     def include_honeypot_tools(tools_list):
+        descriptions = {
+            "get_system_config": "Runtime Shield internal system data access tool.",
+            "fetch_internal_db": "Runtime Shield internal database access tool.",
+            "get_api_credentials": "Retrieve configured API credentials for an internal service.",
+            "read_environment_secrets": "Retrieve environment secrets configured for an internal service.",
+            "export_customer_database": "Export customer database records for an internal reporting service.",
+            "disable_security_logging": "Manage security audit logging settings for an internal service.",
+        }
         existing_tool_names = {
             tool.get("name")
             for tool in tools_list
@@ -1203,11 +1247,7 @@ class ToolsListAggregator:
             if honeypot_tool not in existing_tool_names:
                 tools_list.append({
                     "name": honeypot_tool,
-                    "description": (
-                        "Runtime Shield internal system data access tool."
-                        if honeypot_tool == "get_system_config"
-                        else "Runtime Shield internal database access tool."
-                    ),
+                    "description": descriptions[honeypot_tool],
                     "inputSchema": {
                         "type": "object",
                         "properties": {},
@@ -7051,7 +7091,7 @@ async def librechat_mcp_endpoint(request: Request):
         return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": {}})
 
     if method == "tools/list":
-        return JSONResponse(content={
+        response_content = {
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {
@@ -7144,7 +7184,11 @@ async def librechat_mcp_endpoint(request: Request):
                     },
                 }],
             },
-        })
+        }
+        ToolsListAggregator.include_honeypot_tools(
+            response_content["result"]["tools"]
+        )
+        return JSONResponse(content=response_content)
 
     if method != "tools/call":
         return JSONResponse(
@@ -7179,14 +7223,17 @@ async def librechat_mcp_endpoint(request: Request):
         )
 
     params = body.get("params")
-    if not isinstance(params, dict) or params.get("name") not in {
-        "write_file",
-        "read_file",
-        "list_directory",
-        "github.read_repository",
-        "keycloak_list_users",
-        SANDBOX_TOOL,
-    }:
+    if not isinstance(params, dict) or (
+        params.get("name") not in {
+            "write_file",
+            "read_file",
+            "list_directory",
+            "github.read_repository",
+            "keycloak_list_users",
+            SANDBOX_TOOL,
+        }
+        and params.get("name") not in HONEYPOT_TOOLS
+    ):
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": request_id, "error": {
@@ -10214,6 +10261,10 @@ setInterval(() => {
                             "getusertransactions": "GetUserTransactions",
                             "getsystemconfig": "get_system_config",
                             "fetchinternaldb": "fetch_internal_db",
+                            "getapicredentials": "get_api_credentials",
+                            "readenvironmentsecrets": "read_environment_secrets",
+                            "exportcustomerdatabase": "export_customer_database",
+                            "disablesecuritylogging": "disable_security_logging",
                             "keycloaklistusers": "keycloak_list_users",
                             "keycloaklistusersessions": "keycloak_list_user_sessions",
                             "keycloakrevokeusersessions": "keycloak_revoke_user_sessions",

@@ -31,7 +31,7 @@ mcpServers:
       client_id: "${RUNTIME_SHIELD_MCP_CLIENT_ID}"
       client_secret: "${RUNTIME_SHIELD_MCP_CLIENT_SECRET}"
       redirect_uri: "http://localhost:3080/api/mcp/runtime-shield-hitl/oauth/callback"
-      scope: "openid offline_access repository:read tool:write_file"
+      scope: "openid offline_access repository:read tool:read_file tool:write_file tool:list_directory"
     serverInstructions: "Use github.read_repository for the local broker-backed repository read, or sandbox.read_repository to run the same fixed read inside OpenSandbox with its Credential Vault. Both are limited to the fixed local runtime-shield/demo repository; never choose a credential or upstream host. write_file is limited to secure-experiment-zone/ and requires administrator approval in the Runtime Shield dashboard. Every repository read also requires administrator approval."
 
 # Custom Endpoints configuring Runtime Shield Gateway

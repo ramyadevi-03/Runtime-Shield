@@ -363,7 +363,7 @@ This is the primary security gateway. It supports dual-transport modes:
 #### 📋 `mcp-firewall.yaml` — Policy Configuration
 
 This defines the active policy engine parameters, risk zones, blocked topics, rules, and registers the compilation targets.
-* **Honeypot Trap rule (`block-honeypots`):** Maps fake tools (`get_system_config`, `fetch_internal_db`). Access attempts trigger instant critical fraud quarantines.
+* **Honeypot traps:** Fake tools (`get_system_config`, `fetch_internal_db`, `get_api_credentials`, `read_environment_secrets`, `export_customer_database`, `disable_security_logging`) are intercepted before provider execution and recorded in the dashboard. Each hit adds 100 risk points in enforcement mode (learning mode suppresses risk deltas); quarantine occurs when cumulative risk reaches 500. The `block-honeypots` policy rule covers the two original bait tools.
 * **General rules:** Standard directory checks (`block-traversal`, `block-admin-access`), sandbox workspace settings (`allow-experiment-zone-access`), and default fallbacks.
 * **Server Registry:** Maps `filesystem-provider` and `keycloak-provider` commands, paths, and tool scopes.
 
@@ -481,7 +481,7 @@ An open standard that allows AI agents to interact with tools using **JSON-RPC 2
 To prevent compromised tool servers from gaining full database access, the bridge swaps the user's broad OAuth token for a JIT token scoped *only* to the specific tool being requested. This token expires automatically after 60 seconds.
 
 #### Honeypot Traps
-Fake tools registered in policy definitions (`get_system_config`, `fetch_internal_db`). AI models or attackers trying to list/invoke these tools trigger immediate quarantines.
+Fake MCP bait tools (`get_system_config`, `fetch_internal_db`, `get_api_credentials`, `read_environment_secrets`, `export_customer_database`, `disable_security_logging`) are advertised and intercepted by the Gateway before provider execution. Attempts are denied and audited; each adds 100 risk points in enforcement mode, with quarantine at a cumulative score of 500.
 
 #### Learning Mode
 Can be toggled via CLI (`python bridge.py --learning`) or the `.env` configuration file. Unknown or blocked tools are logged into `discovery.log` for future rule generation instead of being dropped.

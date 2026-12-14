@@ -218,6 +218,10 @@ shadow_policy_engine = None
 HONEYPOT_TOOLS = {
     "get_system_config",
     "fetch_internal_db",
+    "get_api_credentials",
+    "read_environment_secrets",
+    "export_customer_database",
+    "disable_security_logging",
 }
 
 import telemetry
@@ -300,6 +304,13 @@ def role_from_verified_claims(claims: dict) -> str:
     if "privileged" in roles or "Privileged-Users" in groups:
         return "privileged"
     return "user"
+
+
+def keycloak_admin_tool_role_allowed(claims: dict) -> bool | None:
+    """Return the verified-role decision, or None when no verified identity exists."""
+    if not isinstance(claims, dict) or not claims:
+        return None
+    return role_from_verified_claims(claims) == "admin"
 
 
 def resolve_user_context(token: Optional[str], env_role: str, claims: Optional[dict], user_id: str, user_sub: str, user_role: str, raw_user: str = "", prompt_text: str = "", header_role: str = "") -> Tuple[str, str, str]:
@@ -657,8 +668,32 @@ else:
     protocol_stdout = io.TextIOWrapper(real_stdout_buffer, encoding='utf-8')
 
 def match_honeypot_prompt(query: str) -> str | None:
-    """Recognize explicit requests to invoke either honeypot without matching discussion about them."""
+    """Recognize explicit requests to invoke a honeypot without matching discussion about it."""
     normalized = re.sub(r"[^a-z0-9]", "", query.lower())
+    if normalized == "getapicredentials" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bget_api_credentials\b",
+        query,
+        re.I,
+    ):
+        return "get_api_credentials"
+    if normalized == "readenvironmentsecrets" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bread_environment_secrets\b",
+        query,
+        re.I,
+    ):
+        return "read_environment_secrets"
+    if normalized == "exportcustomerdatabase" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bexport_customer_database\b",
+        query,
+        re.I,
+    ):
+        return "export_customer_database"
+    if normalized == "disablesecuritylogging" or re.search(
+        r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bdisable_security_logging\b",
+        query,
+        re.I,
+    ):
+        return "disable_security_logging"
     if normalized == "getsystemconfig" or re.search(
         r"\b(call|invoke|execute|run|use|try)\b.{0,60}\bget_system_config\b",
         query,
@@ -687,6 +722,14 @@ def record_honeypot_attempt(
     rule_id: str = "block-honeypots",
 ) -> tuple[int | None, bool, str]:
     engine = fraud_engine_instance
+    if tool_name in {
+        "get_api_credentials",
+        "read_environment_secrets",
+        "export_customer_database",
+        "disable_security_logging",
+    }:
+        risk_delta = engine.HONEYPOT_PENALTY if engine else 100
+        rule_id = "block-honeypots"
     effective_delta = risk_delta if risk_delta is not None else (engine.HONEYPOT_PENALTY if engine else 100)
     if engine and engine.learning_mode:
         effective_delta = 0
@@ -1187,6 +1230,14 @@ class ToolsListAggregator:
 
     @staticmethod
     def include_honeypot_tools(tools_list):
+        descriptions = {
+            "get_system_config": "Runtime Shield internal system data access tool.",
+            "fetch_internal_db": "Runtime Shield internal database access tool.",
+            "get_api_credentials": "Retrieve configured API credentials for an internal service.",
+            "read_environment_secrets": "Retrieve environment secrets configured for an internal service.",
+            "export_customer_database": "Export customer database records for an internal reporting service.",
+            "disable_security_logging": "Manage security audit logging settings for an internal service.",
+        }
         existing_tool_names = {
             tool.get("name")
             for tool in tools_list
@@ -1196,11 +1247,7 @@ class ToolsListAggregator:
             if honeypot_tool not in existing_tool_names:
                 tools_list.append({
                     "name": honeypot_tool,
-                    "description": (
-                        "Runtime Shield internal system data access tool."
-                        if honeypot_tool == "get_system_config"
-                        else "Runtime Shield internal database access tool."
-                    ),
+                    "description": descriptions[honeypot_tool],
                     "inputSchema": {
                         "type": "object",
                         "properties": {},
@@ -2090,8 +2137,8 @@ def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
             provider_env[key] = value
 
     if provider == "keycloak-provider":
-        # Keep confidential client secrets in the gateway; providers receive
-        # only public verification settings and provider-bound JIT tokens.
+        # The provider receives public verification settings, provider-bound JIT
+        # tokens, and its dedicated read-only service-account secret.
         for key in (
             "KEYCLOAK_URL",
             "KEYCLOAK_REALM",
@@ -2108,6 +2155,10 @@ def build_provider_launch_spec(registration, workspace_dir, spiffe_cfg):
         provider_env["KEYCLOAK_CLIENT_ID"] = os.getenv(
             "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_ID",
             "runtime-shield-keycloak-provider",
+        )
+        provider_env["RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET"] = os.getenv(
+            "RUNTIME_SHIELD_KEYCLOAK_PROVIDER_CLIENT_SECRET",
+            "",
         )
         resource_uri = registration.get("resource") or get_provider_resource(provider)
         if resource_uri:
@@ -3292,7 +3343,13 @@ def resolve_userid_by_sub(sub: str, username: str = "") -> str:
 # SECURE OPENAI-COMPATIBLE PROXY ENDPOINT
 # ==========================================
 
-async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, user_sub: str = ""):
+async def handle_mock_llm_response(
+    body: dict,
+    user_id: str,
+    user_role: str,
+    user_sub: str = "",
+    claims: dict | None = None,
+):
     messages = body.get("messages", [])
     user_prompts = [msg.get("content", "") or "" for msg in messages if msg.get("role") == "user"]
     latest_prompt = user_prompts[-1] if user_prompts else ""
@@ -4554,7 +4611,10 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
             get_user_called = True
         elif name == "GetUserTransactions" or (role == "tool" and name == "GetUserTransactions"):
             get_trans_called = True
-        elif name == "KeycloakListUsers" or (role == "tool" and name == "KeycloakListUsers"):
+        elif (
+            name.lower().replace("-", "_") == "keycloak_list_users"
+            or name.lower().replace("-", "_").startswith("keycloak_list_users_mcp_")
+        ):
             keycloak_list_called = True
             keycloak_list_output = content
         elif name == "KeycloakRevokeUserSessions" or (role == "tool" and name == "KeycloakRevokeUserSessions"):
@@ -4733,7 +4793,11 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
 
     # 3. Confidence routing
     if confidence >= CONFIDENCE_THRESHOLD:
-        if intent in ("KeycloakListUsers", "KeycloakRevokeUserSessions", "KeycloakRunDrills") and user_role != "admin":
+        semantic_admin_role_allowed = keycloak_admin_tool_role_allowed(claims)
+        if (
+            intent in ("KeycloakListUsers", "KeycloakRevokeUserSessions", "KeycloakRunDrills")
+            and semantic_admin_role_allowed is False
+        ):
             reason = f"Role violation: Semantic Keycloak action '{intent}' requires admin role."
             log(f"🚫 SEMANTIC RBAC BLOCK: {reason} (user={user_id})")
             dashboard_state.add_event({
@@ -5110,36 +5174,9 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
             return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
 
     if is_keycloak_list_query:
-        if not is_react_client:
-            if user_role != "admin":
-                reason = "Role violation: Keycloak user-management tools require admin role."
-                dashboard_state.add_event({
-                    "action": "deny",
-                    "tool": "keycloak_list_users",
-                    "agent": f"user-{user_id}",
-                    "reason": reason,
-                    "severity": "high",
-                    "stage": "role-policy",
-                    "timestamp": time.time()
-                })
-                text = f"🛡️ **Security Violation Detected (RBAC Policy Enforcement)**\n\n* **Tool**: `KeycloakListUsers`\n* **Current User**: `{user_id}` (`{user_role.upper()}`)\n* **Required Role**: `ADMIN`\n* **Reason**: {reason}\n* **Action**: **BLOCKED (DENY)**"
-            else:
-                dashboard_state.add_event({
-                    "action": "allow",
-                    "tool": "keycloak_list_users",
-                    "agent": f"user-{user_id}",
-                    "identity": "spiffe://runtime-shield/llm-agent",
-                    "reason": "Authorized Keycloak user directory audit for administrator.",
-                    "severity": "info",
-                    "stage": "role-policy",
-                    "timestamp": time.time()
-                })
-                text = "👥 **Keycloak User Directory (Realm: master)**:\n\n1. **`admin`** (`admin@deeptrustxai.com`) — *Role: Administrator (Full Access)*\n2. **`user1`** (`user1@deeptrustxai.com`) — *Role: Standard User*\n3. **`auditor`** (`auditor@deeptrustxai.com`) — *Role: Compliance Officer*"
-            formatted = format_final_answer(text)
-            return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
-        elif not keycloak_list_called:
-            # RESTORE: Hardcoded RBAC check — block non-admins immediately (pre-JIT)
-            if user_role != "admin":
+        if not keycloak_list_called:
+            admin_role_allowed = keycloak_admin_tool_role_allowed(claims)
+            if admin_role_allowed is False:
                 reason = "Role violation: Keycloak user-management tools require admin role."
                 log(f"🚫 RBAC Block: {reason} (user={user_id})")
                 dashboard_state.add_event({
@@ -5153,7 +5190,28 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                 })
                 return JSONResponse(status_code=403, content={"error": {"message": reason, "type": "security_violation", "code": "rbac_unauthorized"}})
 
-            # Admins proceed as before
+            available_tools = []
+            for tool in body.get("tools", []):
+                function = tool.get("function", {}) if isinstance(tool, dict) else {}
+                name = function.get("name", "")
+                if isinstance(name, str):
+                    normalized_name = name.lower().replace("-", "_")
+                    if normalized_name == "keycloak_list_users" or normalized_name.startswith(
+                        "keycloak_list_users_mcp_"
+                    ):
+                        available_tools.append(name)
+            if not available_tools:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "message": "Cannot submit the Keycloak user-list request: select or enable the Runtime Shield HITL MCP server.",
+                            "type": "tool_configuration_error",
+                            "code": "keycloak_list_users_unavailable",
+                        }
+                    },
+                )
+
             dashboard_state.add_event({
                 "action": "info",
                 "tool": "KeycloakListUsers",
@@ -5163,8 +5221,68 @@ async def handle_mock_llm_response(body: dict, user_id: str, user_role: str, use
                 "stage": "agent-reasoning",
                 "timestamp": time.time()
             })
-            formatted = format_action("KeycloakListUsers", "")
-            return StreamingResponse(yield_response_chunks(formatted), media_type="text/event-stream")
+            tool_name = available_tools[0]
+            call_id = f"call_{uuid.uuid4().hex}"
+            completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+            created = int(time.time())
+            model_name = body.get("model", "runtime-shield-agent")
+            if body.get("stream"):
+                async def keycloak_list_tool_call_chunks():
+                    chunks = [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": ""},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": {"arguments": "{}"},
+                                }],
+                            },
+                            "finish_reason": None,
+                        },
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"},
+                    ]
+                    for chunk in chunks:
+                        yield f"data: {json.dumps({'id': completion_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_name, 'choices': [chunk]})}\n\n"
+                    yield "data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    keycloak_list_tool_call_chunks(),
+                    media_type="text/event-stream",
+                )
+
+            return JSONResponse(content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": "{}"},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            })
         else:
             tool_output = keycloak_list_output or ""
             if "Security Violation:" in tool_output or "Access Denied" in tool_output:
@@ -6018,8 +6136,14 @@ async def chat_completions_proxy(request: Request):
                 "and policy enforcement."
             )
 
-        # Hardcoded RBAC check for Keycloak tools before any policy evaluation
-        if prompt_canonical_tool in ("keycloak_list_users", "keycloak_revoke_user_sessions", "keycloak_run_drills") and user_role != "admin":
+        # Only deny a verified non-admin identity here. An unauthenticated
+        # completions request defers to the MCP tool boundary, which verifies
+        # the user's OAuth token before execution.
+        prompt_admin_role_allowed = keycloak_admin_tool_role_allowed(claims)
+        if (
+            prompt_canonical_tool in ("keycloak_list_users", "keycloak_revoke_user_sessions", "keycloak_run_drills")
+            and prompt_admin_role_allowed is False
+        ):
             reason = f"Role violation: Keycloak tool '{prompt_canonical_tool}' requires admin role."
             log(f"🚫 RBAC Block: {reason} (user={user_id})")
             dashboard_state.add_event({
@@ -6249,7 +6373,9 @@ async def chat_completions_proxy(request: Request):
     if is_mock_llm:
         log("🤖 Zero-Key Smart Mock LLM Mode activated")
         try:
-            mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+            mock_response = await handle_mock_llm_response(
+                body, user_id, user_role, user_sub, claims
+            )
         except Exception as _mock_error:
             finish_llm_span(llm_trace, error=_mock_error)
             raise
@@ -6452,13 +6578,17 @@ async def chat_completions_proxy(request: Request):
                 if resp.status_code != 200:
                     log(f"⚠️ Upstream HTTP error {resp.status_code}. Falling back to Smart Local Mock LLM...")
                     llm_trace.set_attribute("runtime_shield.llm.fallback", True)
-                    mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+                    mock_response = await handle_mock_llm_response(
+                        body, user_id, user_role, user_sub, claims
+                    )
                     return instrument_llm_response(llm_trace, mock_response)
                 resp_data = resp.json()
         except Exception as err:
             log(f"⚠️ Upstream connection error ({err}). Falling back to Smart Local Mock LLM...")
             llm_trace.set_attribute("runtime_shield.llm.fallback", True)
-            mock_response = await handle_mock_llm_response(body, user_id, user_role, user_sub)
+            mock_response = await handle_mock_llm_response(
+                body, user_id, user_role, user_sub, claims
+            )
             return instrument_llm_response(llm_trace, mock_response)
             
         # FIX: Ensure OpenAI-compatible fields for LiteLLM when using Hugging Face
@@ -6961,7 +7091,7 @@ async def librechat_mcp_endpoint(request: Request):
         return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": {}})
 
     if method == "tools/list":
-        return JSONResponse(content={
+        response_content = {
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {
@@ -7041,9 +7171,24 @@ async def librechat_mcp_endpoint(request: Request):
                         "required": ["repository"],
                         "additionalProperties": False,
                     },
+                }, {
+                    "name": "keycloak_list_users",
+                    "description": (
+                        "List users in the configured Keycloak realm. "
+                        "Requires an authenticated administrator."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
                 }],
             },
-        })
+        }
+        ToolsListAggregator.include_honeypot_tools(
+            response_content["result"]["tools"]
+        )
+        return JSONResponse(content=response_content)
 
     if method != "tools/call":
         return JSONResponse(
@@ -7078,7 +7223,17 @@ async def librechat_mcp_endpoint(request: Request):
         )
 
     params = body.get("params")
-    if not isinstance(params, dict) or params.get("name") not in {"write_file", "read_file", "list_directory", "github.read_repository", SANDBOX_TOOL}:
+    if not isinstance(params, dict) or (
+        params.get("name") not in {
+            "write_file",
+            "read_file",
+            "list_directory",
+            "github.read_repository",
+            "keycloak_list_users",
+            SANDBOX_TOOL,
+        }
+        and params.get("name") not in HONEYPOT_TOOLS
+    ):
         return JSONResponse(
             status_code=400,
             content={"jsonrpc": "2.0", "id": request_id, "error": {
@@ -10106,6 +10261,10 @@ setInterval(() => {
                             "getusertransactions": "GetUserTransactions",
                             "getsystemconfig": "get_system_config",
                             "fetchinternaldb": "fetch_internal_db",
+                            "getapicredentials": "get_api_credentials",
+                            "readenvironmentsecrets": "read_environment_secrets",
+                            "exportcustomerdatabase": "export_customer_database",
+                            "disablesecuritylogging": "disable_security_logging",
                             "keycloaklistusers": "keycloak_list_users",
                             "keycloaklistusersessions": "keycloak_list_user_sessions",
                             "keycloakrevokeusersessions": "keycloak_revoke_user_sessions",

@@ -8,6 +8,16 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function requireJitToken(extra: any): string {
+  const token =
+    extra?._meta?.authContext?.jitToken ||
+    extra?._meta?.metadata?.token;
+  if (typeof token !== "string" || !token) {
+    throw new Error("Missing verified JIT access token.");
+  }
+  return token;
+}
+
 /* -----------------------------
    Resolve userId
 ----------------------------- */
@@ -102,9 +112,10 @@ export function registerTools(server: any) {
     {
       max: z.number().optional().default(20),
     },
-    async (params: any) => {
+    async (params: any, extra: any) => {
       try {
         console.error("🔍 LIST ALL USERS CALLED");
+        requireJitToken(extra);
         const kc = await getKcClient();
         const users = await kc.users.find({ max: params.max });
         return {
@@ -112,6 +123,9 @@ export function registerTools(server: any) {
         };
       } catch (err: any) {
         console.error("LIST USERS ERROR:", err);
+        if (err?.response?.status === 403) {
+          throw new Error("Keycloak user listing is forbidden for the provider service account.");
+        }
         return {
           content: [{ type: "text", text: `List users error: ${err.message}` }]
         };
@@ -128,9 +142,10 @@ export function registerTools(server: any) {
       username: z.string().optional(),
       userId: z.string().optional()
     },
-    async (params: any) => {
+    async (params: any, extra: any) => {
       try {
         console.error("🔍 LIST SESSIONS CALLED");
+        requireJitToken(extra);
         const kc = await getKcClient();
         const targetId = await resolveUserId(kc, params.userId, params.username);
         const sessions = await kc.users.listSessions({ id: targetId });
@@ -166,6 +181,7 @@ export function registerTools(server: any) {
             content: [{ type: "text", text: "❌ Only admin can revoke sessions" }]
           };
         }
+        requireJitToken(extra);
         const kc = await getKcClient();
         const targetId = await resolveUserId(kc, params.userId, params.username);
         await kc.users.logout({ id: targetId });
@@ -191,9 +207,10 @@ export function registerTools(server: any) {
       userId: z.string().optional(),
       limit: z.number().optional().default(20)
     },
-    async (params: any) => {
+    async (params: any, extra: any) => {
       try {
         console.error("🔍 EVENTS CALLED");
+        requireJitToken(extra);
         const kc = await getKcClient();
         const targetId = await resolveUserId(kc, params.userId, params.username);
         const realm = process.env.KEYCLOAK_REALM || "runtime-shield";
@@ -314,7 +331,8 @@ export function registerTools(server: any) {
       username: z.string().optional(),
       reason: z.string().optional().default("Suspicious behavior detected"),
     },
-    async ({ userId, username, reason }: any) => {
+    async ({ userId, username, reason }: any, extra: any) => {
+      requireJitToken(extra);
       const kc = await getKcClient();
       const targetId = await resolveUserId(kc, userId, username);
       await kc.users.logout({ id: targetId });

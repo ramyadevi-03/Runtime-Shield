@@ -26,7 +26,7 @@ network_mode = "bridge"
 host_ip = "host.docker.internal"
 # Keep sandbox control/data ports on the Docker bridge, not on public
 # interfaces.  The gateway reaches them through host.docker.internal.
-publish_host = "172.17.0.1"
+publish_host = "127.0.0.1"
 port_range_min = 40000
 port_range_max = 41000
 drop_capabilities = [

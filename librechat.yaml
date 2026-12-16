@@ -32,7 +32,7 @@ mcpServers:
       client_secret: "${RUNTIME_SHIELD_MCP_CLIENT_SECRET}"
       redirect_uri: "http://localhost:3080/api/mcp/runtime-shield-hitl/oauth/callback"
       scope: "openid offline_access repository:read tool:read_file tool:write_file tool:list_directory"
-    serverInstructions: "Use github.read_repository for the local broker-backed repository read, or sandbox.read_repository to run the same fixed read inside OpenSandbox with its Credential Vault. Both are limited to the fixed local runtime-shield/demo repository; never choose a credential or upstream host. write_file is limited to secure-experiment-zone/ and requires administrator approval in the Runtime Shield dashboard. Every repository read also requires administrator approval."
+    serverInstructions: "You have access to all authorized Runtime Shield MCP tools, including list_directory, read_file, sandbox.read_repository, a2a.delegate, and credential.* tools. For temporary credentials: call credential.request_temporary_access with no secret or credential fields, credential.get_lease_status with no lease_id if only one current lease is requested, and credential.revoke_lease with no lease_id if only one current lease is being revoked. Never expose credential values."
 
 # Custom Endpoints configuring Runtime Shield Gateway
 endpoints:
@@ -42,6 +42,7 @@ endpoints:
       baseURL: "http://gateway:5001/v1"
       models:
         default:
+          - "nvidia/nemotron-3.5-super-vl-120b-a12b"
           - "runtime-shield-agent"
           - "meta-llama/Llama-3-8b-instruct"
         fetch: true
@@ -60,6 +61,16 @@ modelSpecs:
   enforce: false
   prioritize: true
   list:
+    - name: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      label: "NVIDIA Nemotron 3.5 Super VL 120B"
+      description: "Conversational NVIDIA NIM model with structured tool calling protected by Runtime Shield."
+      mcpServers:
+        - "runtime-shield-hitl"
+      preset:
+        endpoint: "Runtime Shield Gateway"
+        model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        temperature: 0
+        systemPrompt: "You are an intelligent banking and research assistant at Meridian HealthTech protected by Secure Runtime Shield. You may select any authorized Runtime Shield MCP tool appropriate for the user's request, including list_directory, read_file, sandbox.read_repository, a2a.delegate, and credential management tools. Answer user queries concisely."
     - name: "runtime-shield-agent"
       label: "Runtime Shield Agent"
       description: "Protected agent with real-time OPA authz, Presidio PII masking, and multi-tenant RBAC enforcement."
@@ -69,4 +80,4 @@ modelSpecs:
         endpoint: "Runtime Shield Gateway"
         model: "runtime-shield-agent"
         temperature: 0
-        systemPrompt: "You are an intelligent banking and research assistant at Meridian HealthTech protected by Secure Runtime Shield. Answer user queries concisely."
+        systemPrompt: "You are an intelligent banking and research assistant at Meridian HealthTech protected by Secure Runtime Shield. You may select any authorized Runtime Shield MCP tool appropriate for the user's request, including list_directory, read_file, sandbox.read_repository, a2a.delegate, and credential management tools. Answer user queries concisely."

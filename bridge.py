@@ -5573,6 +5573,7 @@ async def patch_nemo_config(request: Request):
 async def list_models():
     """Standard OpenAI-compatible models discovery endpoint for LibreChat and OpenAI SDKs."""
     model_ids = [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "meta-llama/Llama-3-8b-instruct",
         "gpt-4o",
         "gpt-4",
@@ -6391,12 +6392,33 @@ async def chat_completions_proxy(request: Request):
     spiffe_headers = get_spiffe_headers(incoming_headers=incoming_headers)
     headers.update(spiffe_headers)
 
+    nvidia_tool_name_map = {}
     if is_nvidia:
         if requested_model.startswith("nvidia_nim/"):
             model_id = requested_model[len("nvidia_nim/"):]
         else:
             model_id = requested_model
         body["model"] = model_id
+        # NVIDIA NIM only allows [a-zA-Z0-9_-] in tool/function names.
+        for tool in body.get("tools") or []:
+            if isinstance(tool, dict) and tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                orig_name = tool["function"].get("name", "")
+                sanitized_name = re.sub(r"[^a-zA-Z0-9_-]", "__", orig_name)
+                if sanitized_name != orig_name:
+                    nvidia_tool_name_map[sanitized_name] = orig_name
+                    tool["function"]["name"] = sanitized_name
+        if nvidia_tool_name_map:
+            reverse_map = {v: k for k, v in nvidia_tool_name_map.items()}
+            for msg in body.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("role") == "tool" and msg.get("name") in reverse_map:
+                    msg["name"] = reverse_map[msg["name"]]
+                for tc in msg.get("tool_calls") or []:
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        fn_name = tc["function"].get("name", "")
+                        if fn_name in reverse_map:
+                            tc["function"]["name"] = reverse_map[fn_name]
         target_url = f"{nim_base_url.rstrip('/')}/chat/completions"
         headers["Authorization"] = f"Bearer {nvidia_key}"
         log(f"🛤️ Proxying authenticated chat completion request to NVIDIA NIM model '{model_id}' via NIM API for user: {user_id}")
@@ -6447,12 +6469,14 @@ async def chat_completions_proxy(request: Request):
                             upstream_failed = True
                         else:
                             is_tool_call_stream = False
+                            sent_tool_call_role = False
                             async for line in resp.aiter_lines():
                                 if line.startswith("data: "):
                                     data_content = line[6:].strip()
                                     if data_content == "[DONE]":
                                         if is_tool_call_stream:
                                             yield "data: [DONE]\n\n"
+                                            return
                                         break
 
                                     try:
@@ -6463,9 +6487,31 @@ async def chat_completions_proxy(request: Request):
                                         choices = chunk.get("choices", [])
                                         delta = choices[0].get("delta", {}) if choices else {}
                                         if "tool_calls" in delta or (choices and "tool_calls" in choices[0]):
-                                            is_tool_call_stream = True
+                                            if not is_tool_call_stream:
+                                                is_tool_call_stream = True
+                                                if not sent_tool_call_role and delta.get("role") != "assistant":
+                                                    role_chunk = {
+                                                        "id": chunk.get("id") or f"chatcmpl-{int(time.time())}",
+                                                        "object": "chat.completion.chunk",
+                                                        "created": chunk.get("created") or int(time.time()),
+                                                        "model": chunk.get("model") or requested_model,
+                                                        "choices": [{
+                                                            "index": 0,
+                                                            "delta": {"role": "assistant"},
+                                                            "finish_reason": None
+                                                        }]
+                                                    }
+                                                    yield f"data: {json.dumps(role_chunk)}\n\n"
+                                                    sent_tool_call_role = True
                                             
                                         if is_tool_call_stream:
+                                            if nvidia_tool_name_map:
+                                                for tc in delta.get("tool_calls") or []:
+                                                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                                                        fn_name = tc["function"].get("name", "")
+                                                        if fn_name in nvidia_tool_name_map:
+                                                            tc["function"]["name"] = nvidia_tool_name_map[fn_name]
+                                                data_content = json.dumps(chunk)
                                             yield f"data: {data_content}\n\n"
                                             continue
                                             
@@ -6606,6 +6652,12 @@ async def chat_completions_proxy(request: Request):
         outbound_redacted = False
         for choice in choices:
             msg = choice.get("message", {})
+            if nvidia_tool_name_map:
+                for tc in msg.get("tool_calls") or []:
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        fn_name = tc["function"].get("name", "")
+                        if fn_name in nvidia_tool_name_map:
+                            tc["function"]["name"] = nvidia_tool_name_map[fn_name]
             content = msg.get("content", "")
             if content:
                 # Sanitize JSON response to prevent Pydantic string validation errors
